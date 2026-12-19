@@ -19,6 +19,9 @@ public static class Tasks
 {
     const int ScanTextMax = 150;
     static readonly Regex Control = new(@"[\x00-\x08\x0b\x0c\x0e-\x1f]");
+    static readonly HashSet<string> PageGraphicsOperators =
+        ["S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n", "m", "l", "c", "v", "y", "h",
+         "re", "W", "W*", "sh", "Do"];
 
     // -------------------------------------------------------------------------------------
     // Page classification: "text" | "scan" | "blank"
@@ -72,6 +75,7 @@ public static class Tasks
         public List<PositionedLine> Lines { get; } = [];
         public List<PositionedImage> Images { get; } = [];
         public int SkippedImages { get; set; }
+        public PositionedImage? FullPageFallback { get; set; }
     }
     sealed record PositionedTable(double Top, double Left, double Height,
                                   List<List<List<PositionedGlyph>>> Rows,
@@ -154,17 +158,32 @@ public static class Tasks
                 Math.Max(line.Size, glyphs.Max(x => x.Height)), glyphs));
         }
 
-        foreach (var image in page.GetImages())
+        try
         {
-            if (!image.TryGetPng(out var png) || png.Length == 0)
+            foreach (var image in page.GetImages())
             {
-                result.SkippedImages++;
-                continue;
+                if (!image.TryGetPng(out var png) || png.Length == 0)
+                {
+                    result.SkippedImages++;
+                    continue;
+                }
+                result.Images.Add(new PositionedImage(png, image.Bounds.Left - crop.Left,
+                    crop.Top - image.Bounds.Top, image.Bounds.Width, image.Bounds.Height));
             }
-            result.Images.Add(new PositionedImage(png, image.Bounds.Left - crop.Left,
-                crop.Top - image.Bounds.Top, image.Bounds.Width, image.Bounds.Height));
         }
+        catch (Exception) { result.SkippedImages++; }
         return result;
+    }
+
+    static PositionedImage RenderFullPageFallback(string src, string? password, int pageIndex, PositionedPage page)
+    {
+        string image = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.png");
+        try
+        {
+            Conversion.SavePng(image, src, pageIndex, password, new RenderOptions { Dpi = 300 });
+            return new PositionedImage(File.ReadAllBytes(image), 0, 0, page.Width, page.Height);
+        }
+        finally { try { File.Delete(image); } catch { } }
     }
 
     static PositionedPage ReadOcrPage(byte[] tsv, double width, double height)
@@ -420,6 +439,36 @@ public static class Tasks
         {
             var page = pages[pageIndex];
             double scale = Math.Min(1, 1584 / Math.Max(page.Width, page.Height));
+            if (page.FullPageFallback is { } fullPage)
+            {
+                var paragraph = new W.Paragraph(
+                    new W.ParagraphProperties(
+                        new W.SpacingBetweenLines
+                        {
+                            Before = "0", After = "0", Line = "1",
+                            LineRule = W.LineSpacingRuleValues.Exact
+                        },
+                        new W.Indentation { Left = "0" }),
+                    ImageRun(main, fullPage with
+                    {
+                        Width = fullPage.Width * scale,
+                        Height = fullPage.Height * scale
+                    }, imageId++));
+                body.Append(paragraph);
+                var fallbackSection = new W.SectionProperties();
+                if (pageIndex + 1 < pages.Count)
+                    fallbackSection.Append(new W.SectionType { Val = W.SectionMarkValues.NextPage });
+                fallbackSection.Append(
+                    new W.PageSize
+                    {
+                        Width = (uint)Math.Clamp(Math.Round(page.Width * scale * 20), 1, 31680),
+                        Height = (uint)Math.Clamp(Math.Round(page.Height * scale * 20), 1, 31680),
+                        Orient = page.Width > page.Height ? W.PageOrientationValues.Landscape : W.PageOrientationValues.Portrait
+                    },
+                    new W.PageMargin { Top = 0, Right = 0, Bottom = 0, Left = 0, Header = 0, Footer = 0, Gutter = 0 });
+                paragraph.ParagraphProperties!.Append(fallbackSection);
+                continue;
+            }
             var tables = FindTables(page.Lines, out var tableLineIndexes);
             var separateImages = new List<PositionedImage>();
             foreach (var image in page.Images)
@@ -600,8 +649,7 @@ public static class Tasks
 
         var layouts = new PositionedPage[n];
         var rotated = new bool[n];
-        var vectorArtwork = new bool[n];
-        var vectorOnly = new bool[n];
+        int fallbackPages = 0, undecodableGraphicPages = 0;
 
         c.Log($"  extracting positioned text and graphics from {n} page(s)");
         using (var pig = UglyToad.PdfPig.PdfDocument.Open(src,
@@ -612,71 +660,40 @@ public static class Tasks
                 c.Ct.ThrowIfCancellationRequested();
                 var page = pig.GetPage(i + 1);
                 rotated[i] = page.Rotation.Value % 360 != 0;
-                vectorArtwork[i] = page.Operations.Any(operation => operation.Operator is "S" or "f" or "B" or "re");
-                vectorOnly[i] = page.Letters.Count == 0 && vectorArtwork[i];
+                bool hasUnmodeledGraphics = page.Operations.Any(operation =>
+                    PageGraphicsOperators.Contains(operation.Operator));
                 layouts[i] = ReadPositionedPage(page);
-                if (kinds[i] == "scan" || vectorOnly[i])
+                bool needsFallback = hasUnmodeledGraphics || layouts[i].SkippedImages > 0 ||
+                                     kinds[i] == "scan" || rotated[i];
+                if (needsFallback)
                 {
-                    layouts[i].Lines.Clear();
-                    layouts[i].Images.Clear();
+                    layouts[i].FullPageFallback = RenderFullPageFallback(src, pw, i, layouts[i]);
+                    fallbackPages++;
+                    if (layouts[i].SkippedImages > 0) undecodableGraphicPages++;
                 }
                 c.Progress(0.15 * (i + 1) / n);
             }
         }
         var need = Enumerable.Range(0, n).Where(i =>
-            (o.OcrMode == "Force OCR" && kinds[i] != "blank" && !vectorOnly[i]) ||
-            (o.OcrMode == "Auto" && kinds[i] != "blank" && !vectorOnly[i] &&
-             (kinds[i] == "scan" || rotated[i]))).ToList();
+            layouts[i].FullPageFallback == null &&
+            (o.OcrMode == "Force OCR" && kinds[i] != "blank" ||
+             o.OcrMode == "Auto" && kinds[i] == "scan")).ToList();
         if (need.Count > 0)
         {
             c.Log($"  recognizing positioned text with OCR ({o.Lang}) on {need.Count} page(s) with {c.Workers} thread(s)");
-            c.Log("  note: OCR output keeps editable recognized text, not the original scanned page background; choose OCR Off to retain those pages as images");
             Ocr.Run(c, src, pw, need, false, (i, data) =>
                     layouts[i] = ReadOcrPage(data, layouts[i].Width, layouts[i].Height),
                 (k, t) => c.Progress(0.15 + 0.75 * k / t), tsv: true);
         }
 
-        if (o.OcrMode == "Off")
-        {
-            for (int i = 0; i < n; i++)
-            {
-                if (kinds[i] != "scan" && !rotated[i] && !vectorOnly[i]) continue;
-                string image = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.png");
-                try
-                {
-                    Conversion.SavePng(image, src, i, pw, new RenderOptions { Dpi = 150 });
-                    layouts[i].Images.Clear();
-                    layouts[i].Lines.Clear();
-                    layouts[i].Images.Add(new PositionedImage(File.ReadAllBytes(image), 0, 0,
-                        layouts[i].Width, layouts[i].Height));
-                }
-                finally { try { File.Delete(image); } catch { } }
-            }
-        }
-
-        for (int i = 0; i < n; i++)
-        {
-            if (!vectorOnly[i] || o.OcrMode == "Off") continue;
-            string image = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.png");
-            try
-            {
-                Conversion.SavePng(image, src, i, pw, new RenderOptions { Dpi = 150 });
-                layouts[i].Images.Add(new PositionedImage(File.ReadAllBytes(image), 0, 0,
-                    layouts[i].Width, layouts[i].Height));
-            }
-            finally { try { File.Delete(image); } catch { } }
-        }
-
-        int skippedImages = layouts.Sum(page => page.SkippedImages);
-        if (skippedImages > 0)
-            c.Log($"  note: {skippedImages} embedded image(s) could not be decoded by PdfPig and were omitted");
+        if (fallbackPages > 0)
+            c.Log($"  {fallbackPages} page(s) use a 300 DPI full-page visual fallback to retain all graphics; their content is not individually editable");
+        if (undecodableGraphicPages > 0)
+            c.Log($"  full-page rendering retained all visual content on {undecodableGraphicPages} page(s) with graphics PdfPig could not decode");
         int tables = layouts.Sum(page => FindTables(page.Lines, out _).Count);
         c.Log(tables > 0
             ? $"  reconstructed {tables} aligned table(s) as editable Word tables"
             : "  no reliably aligned tables detected; remaining text stays in positioned paragraphs");
-        int vectorPages = Enumerable.Range(0, n).Count(i => vectorArtwork[i] && !vectorOnly[i]);
-        if (vectorPages > 0)
-            c.Log($"  note: vector artwork on {vectorPages} text page(s) is not recreated; text and decodable images are retained");
 
         Util.Staged(final, tmp => WritePositionedDocx(tmp, layouts.ToList()));
         c.Progress(1);
