@@ -10,10 +10,6 @@ on:
 permissions:
   contents: write           # needed only to attach the exe to a GitHub Release
 
-env:
-  # Folder that contains PageMorph.csproj (change if you keep the files in the repo root, use ".")
-  PROJECT_DIR: PageMorph
-
 jobs:
   build:
     runs-on: windows-latest
@@ -27,12 +23,25 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
+      - name: Find the project file
+        id: proj
+        shell: pwsh
+        run: |
+          Write-Host "Files in the repo:"
+          Get-ChildItem -Recurse -File | Where-Object { $_.FullName -notmatch '\\\.git\\' } |
+            ForEach-Object { Resolve-Path -Relative $_.FullName }
+          $csproj = Get-ChildItem -Recurse -Filter *.csproj | Select-Object -First 1
+          if (-not $csproj) { throw "No .csproj file found in the repository. Did you commit PageMorph.csproj?" }
+          $rel = Resolve-Path -Relative $csproj.FullName
+          Write-Host "Using project: $rel"
+          "path=$rel" >> $env:GITHUB_OUTPUT
+
       - name: Restore
-        run: dotnet restore "${{ env.PROJECT_DIR }}/PageMorph.csproj" -r win-x64
+        run: dotnet restore "${{ steps.proj.outputs.path }}" -r win-x64
 
       - name: Publish (single self-contained exe)
         run: >
-          dotnet publish "${{ env.PROJECT_DIR }}/PageMorph.csproj"
+          dotnet publish "${{ steps.proj.outputs.path }}"
           -c Release
           -r win-x64
           --self-contained true
