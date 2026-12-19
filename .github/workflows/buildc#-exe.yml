@@ -1,0 +1,63 @@
+name: Build PageMorph exe
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:        # lets you run it manually from the Actions tab
+
+permissions:
+  contents: write           # needed only to attach the exe to a GitHub Release
+
+env:
+  # Folder that contains PageMorph.csproj (change if you keep the files in the repo root, use ".")
+  PROJECT_DIR: PageMorph
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore "${{ env.PROJECT_DIR }}/PageMorph.csproj" -r win-x64
+
+      - name: Publish (single self-contained exe)
+        run: >
+          dotnet publish "${{ env.PROJECT_DIR }}/PageMorph.csproj"
+          -c Release
+          -r win-x64
+          --self-contained true
+          --no-restore
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o publish
+
+      - name: Show result
+        shell: pwsh
+        run: Get-ChildItem publish | Format-Table Name, Length
+
+      - name: Upload exe as a downloadable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PageMorph-win-x64
+          path: publish/PageMorph.exe
+          if-no-files-found: error
+          retention-days: 90
+
+      # Tag a version (git tag v1.0 && git push --tags) and the exe is also attached to a Release
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: publish/PageMorph.exe
