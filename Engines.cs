@@ -225,7 +225,6 @@ public static class Ocr
     {
         Need(c.O.Lang);
         const int dpi = 300;
-        byte[] pdfBytes = File.ReadAllBytes(pdfPath);
         string td = Util.TempDir();
         using var abort = CancellationTokenSource.CreateLinkedTokenSource(c.Ct);
         using var sem = new SemaphoreSlim(c.Workers);
@@ -241,8 +240,7 @@ public static class Ocr
                 abort.Token.ThrowIfCancellationRequested();
 
                 string png = Path.Combine(td, $"p{i}.png");
-                using (var ms = new MemoryStream(pdfBytes))
-                    Conversion.SavePng(png, ms, i, password, new RenderOptions { Dpi = dpi });
+                Conversion.SavePng(png, pdfPath, i, password, new RenderOptions { Dpi = dpi });
 
                 string input = png;
                 if (asPdf)   // JPEG keeps the OCR'd PDF small
