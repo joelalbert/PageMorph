@@ -90,7 +90,7 @@ public static class Tasks
         // Digital PDF (or only a few picture pages): let Word re-flow it, keeping tables and columns
         if (o.OcrMode != "Force OCR" && (o.OcrMode == "Off" || scans.Count == 0 || few))
         {
-            c.Log("  converting with Microsoft Word (layout preserved)");
+            c.Log($"  opening {n} page(s) in Microsoft Word (a Word window will appear; large PDFs can take minutes)");
             if (scans.Count > 0 && o.OcrMode == "Auto")
                 c.Log($"  note: {scans.Count} image-only page(s) stay pictures; use Force OCR to read them as text");
             string source = src, unlocked = "";
@@ -101,7 +101,7 @@ public static class Tasks
                 copy.Save(unlocked);
                 source = unlocked;
             }
-            try { Util.Staged(final, tmp => c.Office.PdfToDocx(source, tmp, c.Ct)); }
+            try { Util.Staged(final, tmp => { c.Office.PdfToDocx(source, tmp, c.Ct); c.Log("  Word finished"); }); }
             finally { if (unlocked.Length > 0) try { File.Delete(unlocked); } catch { } }
             return [final];
         }
