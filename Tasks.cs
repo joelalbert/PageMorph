@@ -234,15 +234,13 @@ public static class Tasks
         Directory.CreateDirectory(folder);
         int width = Math.Max(3, n.ToString().Length);
         c.Log($"  rendering {n} page(s) at {dpi} DPI to {(png ? "PNG" : "JPG")}");
-        byte[] bytes = File.ReadAllBytes(src);
         for (int i = 0; i < n; i++)
         {
             c.Ct.ThrowIfCancellationRequested();
             string target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(src)}_page_{(i + 1).ToString().PadLeft(width, '0')}{(png ? ".png" : ".jpg")}");
-            using var ms = new MemoryStream(bytes);
             var ro = new RenderOptions { Dpi = dpi };
-            if (png) Conversion.SavePng(target, ms, i, pw, ro);
-            else Conversion.SaveJpeg(target, ms, i, pw, ro);
+            if (png) Conversion.SavePng(target, src, i, pw, ro);
+            else Conversion.SaveJpeg(target, src, i, pw, ro);
             c.Progress((i + 1.0) / n);
         }
         return [folder];
