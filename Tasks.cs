@@ -73,8 +73,13 @@ public static class Tasks
         public List<PositionedImage> Images { get; } = [];
         public int SkippedImages { get; set; }
     }
-    sealed record PositionedItem(double Top, double Left, PositionedLine? Line, PositionedImage? Image);
+    sealed record PositionedTable(double Top, double Left, double Height,
+                                  List<List<List<PositionedGlyph>>> Rows,
+                                  List<double> ColumnStarts, List<double> ColumnRights);
+    sealed record PositionedItem(double Top, double Left, PositionedLine? Line, PositionedImage? Image,
+                                 PositionedTable? Table = null);
     sealed record PositionedFragment(double X, PositionedGlyph? Glyph, PositionedImage? Image);
+    sealed record TableRowCandidate(int LineIndex, PositionedLine Line, List<List<PositionedGlyph>> Cells);
 
     static string PdfFontName(string name, out bool bold, out bool italic)
     {
@@ -234,6 +239,151 @@ public static class Tasks
         a.FontName == b.FontName && a.Bold == b.Bold && a.Italic == b.Italic &&
         a.Color == b.Color && Math.Abs(a.FontSize - b.FontSize) < 0.01;
 
+    static List<List<PositionedGlyph>> SplitTableCells(PositionedLine line)
+    {
+        var glyphs = line.Glyphs.Where(glyph => glyph.Text.Length > 0).OrderBy(glyph => glyph.X).ToList();
+        if (glyphs.Count < 2) return [];
+        double typicalSize = glyphs.Select(glyph => glyph.FontSize).Order().ElementAt(glyphs.Count / 2);
+        double gapThreshold = Math.Max(14, typicalSize * 1.15);
+        var cells = new List<List<PositionedGlyph>> { new() };
+        double right = glyphs[0].Right;
+        cells[0].Add(glyphs[0]);
+        for (int i = 1; i < glyphs.Count; i++)
+        {
+            if (glyphs[i].X - right > gapThreshold) cells.Add([]);
+            cells[^1].Add(glyphs[i]);
+            right = glyphs[i].Right;
+        }
+        return cells.Count >= 2 ? cells : [];
+    }
+
+    static List<PositionedTable> FindTables(List<PositionedLine> lines, out HashSet<int> tableLineIndexes)
+    {
+        var consumedLineIndexes = new HashSet<int>();
+        tableLineIndexes = consumedLineIndexes;
+        var candidates = lines.Select((line, index) =>
+                new TableRowCandidate(index, line, SplitTableCells(line)))
+                .Where(candidate => candidate.Cells.Count >= 2 && candidate.Line.Images.Count == 0)
+            .ToList();
+        var tables = new List<PositionedTable>();
+        var group = new List<TableRowCandidate>();
+
+        void CompleteGroup()
+        {
+            if (group.Count < 2) { group.Clear(); return; }
+            int columns = group[0].Cells.Count;
+            var starts = Enumerable.Range(0, columns)
+                .Select(column => group.Min(row => row.Cells[column][0].X)).ToList();
+            var rights = Enumerable.Range(0, columns)
+                .Select(column => group.Max(row => row.Cells[column][^1].Right)).ToList();
+            double top = group.Min(row => row.Line.Top);
+            double bottom = group.Max(row => row.Line.Top + row.Line.Height);
+            tables.Add(new PositionedTable(top, starts[0], bottom - top,
+                group.Select(row => row.Cells).ToList(), starts, rights));
+            foreach (var row in group) consumedLineIndexes.Add(row.LineIndex);
+            group.Clear();
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (group.Count == 0) { group.Add(candidate); continue; }
+            var previous = group[^1];
+            bool adjacent = candidate.LineIndex == previous.LineIndex + 1;
+            bool sameColumns = candidate.Cells.Count == previous.Cells.Count;
+            double verticalGap = candidate.Line.Top - (previous.Line.Top + previous.Line.Height);
+            double rowGapLimit = Math.Max(28, Math.Max(candidate.Line.Height, previous.Line.Height) * 2.5);
+            double tolerance = Math.Max(10, Math.Min(candidate.Line.Height, previous.Line.Height) * 0.75);
+            bool aligned = sameColumns && Enumerable.Range(0, candidate.Cells.Count).All(column =>
+                Math.Abs(candidate.Cells[column][0].X - previous.Cells[column][0].X) <= tolerance);
+            if (adjacent && verticalGap >= 0 && verticalGap <= rowGapLimit && aligned)
+                group.Add(candidate);
+            else
+            {
+                CompleteGroup();
+                group.Add(candidate);
+            }
+        }
+        CompleteGroup();
+        return tables;
+    }
+
+    static void AppendCellText(W.Paragraph paragraph, List<PositionedGlyph> glyphs, double scale)
+    {
+        glyphs = glyphs.Where(glyph => glyph.Text.Length > 0).ToList();
+        if (glyphs.Count == 0) return;
+        PositionedGlyph? style = null;
+        var text = new System.Text.StringBuilder();
+        double previousRight = glyphs.Count == 0 ? 0 : glyphs[0].X * scale;
+        void Flush()
+        {
+            if (style == null || text.Length == 0) return;
+            paragraph.Append(TextRun(style with { Text = text.ToString(), FontSize = style.FontSize * scale }));
+            style = null;
+            text.Clear();
+        }
+
+        foreach (var glyph in glyphs.OrderBy(glyph => glyph.X))
+        {
+            double gap = glyph.X * scale - previousRight;
+            if (style != null && !SameStyle(style, glyph)) Flush();
+            if (gap > Math.Max(1, glyph.FontSize * scale * 0.2) &&
+                previousRight > glyphs[0].X * scale && !char.IsWhiteSpace(glyph.Text[0]))
+                text.Append(' ');
+            if (style == null) style = glyph;
+            text.Append(glyph.Text);
+            previousRight = Math.Max(previousRight, glyph.Right * scale);
+        }
+        Flush();
+    }
+
+    static W.Table WriteTable(PositionedTable layout, double pageWidth, double scale)
+    {
+        var table = new W.Table();
+        double left = layout.Left * scale;
+        var columnWidths = new List<int>();
+        for (int i = 0; i < layout.ColumnStarts.Count; i++)
+        {
+            double right = i + 1 < layout.ColumnStarts.Count
+                ? layout.ColumnStarts[i + 1] : Math.Min(pageWidth, Math.Max(layout.ColumnRights[i] + 8, layout.ColumnStarts[i] + 48));
+            columnWidths.Add(Math.Max(1, (int)Math.Round((right - layout.ColumnStarts[i]) * scale * 20)));
+        }
+        table.AppendChild(new W.TableProperties(
+            new W.TableWidth { Width = columnWidths.Sum().ToString(), Type = W.TableWidthUnitValues.Dxa },
+            new W.TableIndentation { Width = Math.Max(0, (int)Math.Round(left * 20)), Type = W.TableWidthUnitValues.Dxa },
+            new W.TableLayout { Type = W.TableLayoutValues.Fixed },
+            new W.TableBorders(
+                new W.TopBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" },
+                new W.LeftBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" },
+                new W.BottomBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" },
+                new W.RightBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" },
+                new W.InsideHorizontalBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" },
+                new W.InsideVerticalBorder { Val = W.BorderValues.Single, Size = 4, Color = "D0D0D0" })));
+        table.AppendChild(new W.TableGrid(columnWidths.Select(width => new W.GridColumn { Width = width.ToString() })));
+
+        foreach (var sourceRow in layout.Rows)
+        {
+            var row = new W.TableRow();
+            for (int column = 0; column < columnWidths.Count; column++)
+            {
+                var cell = new W.TableCell();
+                var paragraph = new W.Paragraph(new W.ParagraphProperties(
+                    new W.SpacingBetweenLines { Before = "0", After = "0" }));
+                if (column < sourceRow.Count) AppendCellText(paragraph, sourceRow[column], scale);
+                cell.Append(paragraph, new W.TableCellProperties(
+                    new W.TableCellWidth { Width = columnWidths[column].ToString(), Type = W.TableWidthUnitValues.Dxa },
+                    new W.TableCellVerticalAlignment { Val = W.TableVerticalAlignmentValues.Center },
+                    new W.TableCellMargin(
+                        new W.TopMargin { Width = "40", Type = W.TableWidthUnitValues.Dxa },
+                        new W.StartMargin { Width = "60", Type = W.TableWidthUnitValues.Dxa },
+                        new W.BottomMargin { Width = "40", Type = W.TableWidthUnitValues.Dxa },
+                        new W.EndMargin { Width = "60", Type = W.TableWidthUnitValues.Dxa })));
+                row.Append(cell);
+            }
+            table.Append(row);
+        }
+        return table;
+    }
+
     static W.Run ImageRun(MainDocumentPart main, PositionedImage image, uint id)
     {
         var part = main.AddImagePart(ImagePartType.Png);
@@ -270,6 +420,7 @@ public static class Tasks
         {
             var page = pages[pageIndex];
             double scale = Math.Min(1, 1584 / Math.Max(page.Width, page.Height));
+            var tables = FindTables(page.Lines, out var tableLineIndexes);
             var separateImages = new List<PositionedImage>();
             foreach (var image in page.Images)
             {
@@ -286,11 +437,14 @@ public static class Tasks
                     line.Height = Math.Max(line.Height, image.Height);
                 }
             }
-            var items = page.Lines.Select(line =>
-                    new PositionedItem(line.Top, Math.Min(line.Glyphs[0].X,
-                        line.Images.Count == 0 ? double.MaxValue : line.Images.Min(image => image.X)), line, null))
+            var items = page.Lines.Select((line, index) => (line, index))
+                .Where(pair => !tableLineIndexes.Contains(pair.index))
+                .Select(pair => new PositionedItem(pair.line.Top, Math.Min(pair.line.Glyphs[0].X,
+                    pair.line.Images.Count == 0 ? double.MaxValue : pair.line.Images.Min(image => image.X)), pair.line, null))
                 .Concat(separateImages.Select(image =>
                     new PositionedItem(image.Top, image.X, null, image)))
+                .Concat(tables.Select(table =>
+                    new PositionedItem(table.Top, table.Left, null, null, table)))
                 .OrderBy(item => item.Top).ThenBy(item => item.Left).ToList();
             double previousBottom = 0;
             W.Paragraph? last = null;
@@ -312,7 +466,18 @@ public static class Tasks
                     },
                     new W.Indentation { Left = ((int)Math.Round(left * 20)).ToString() });
 
-                if (item.Line is { } line)
+                if (item.Table is { } table)
+                {
+                    paragraph.ParagraphProperties.GetFirstChild<W.SpacingBetweenLines>()!.Line = "1";
+                    paragraph.ParagraphProperties.GetFirstChild<W.SpacingBetweenLines>()!.LineRule = W.LineSpacingRuleValues.Exact;
+                    paragraph.Append(new W.Run(new W.RunProperties(new W.FontSize { Val = "2" }), new W.Text(" ")));
+                    body.Append(paragraph);
+                    body.Append(WriteTable(table, page.Width, scale));
+                    previousBottom = table.Top * scale + table.Height * scale;
+                    last = null;
+                    continue;
+                }
+                else if (item.Line is { } line)
                 {
                     var fragments = line.Glyphs
                         .Select(glyph => new PositionedFragment(glyph.X, glyph, null))
@@ -400,11 +565,12 @@ public static class Tasks
                 if (item.Line != null) previousBottom = Math.Max(previousBottom, item.Top * scale + height);
             }
 
-            if (last == null)
+            if (body.LastChild is not W.Paragraph)
             {
                 last = new W.Paragraph();
                 body.Append(last);
             }
+            else last = (W.Paragraph)body.LastChild!;
             bool morePages = pageIndex + 1 < pages.Count;
             last.ParagraphProperties ??= new W.ParagraphProperties();
             var section = new W.SectionProperties();
@@ -504,6 +670,10 @@ public static class Tasks
         int skippedImages = layouts.Sum(page => page.SkippedImages);
         if (skippedImages > 0)
             c.Log($"  note: {skippedImages} embedded image(s) could not be decoded by PdfPig and were omitted");
+        int tables = layouts.Sum(page => FindTables(page.Lines, out _).Count);
+        c.Log(tables > 0
+            ? $"  reconstructed {tables} aligned table(s) as editable Word tables"
+            : "  no reliably aligned tables detected; remaining text stays in positioned paragraphs");
         int vectorPages = Enumerable.Range(0, n).Count(i => vectorArtwork[i] && !vectorOnly[i]);
         if (vectorPages > 0)
             c.Log($"  note: vector artwork on {vectorPages} text page(s) is not recreated; text and decodable images are retained");
