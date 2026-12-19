@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>PageMorph</AssemblyName>
+    <RootNamespace>PageMorph</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- All MIT / Apache / BSD licensed (no AGPL, unlike PyMuPDF) -->
+    <PackageReference Include="PDFsharp-GDI" Version="6.1.1" />          <!-- merge, split, rotate, images -> PDF -->
+    <PackageReference Include="PDFtoImage" Version="4.1.1" />            <!-- PDFium rendering (OCR input, PDF -> images) -->
+    <PackageReference Include="PdfPig" Version="0.1.9" />                <!-- text / image detection per page -->
+    <PackageReference Include="DocumentFormat.OpenXml" Version="3.1.0" /> <!-- writes .docx for OCR output -->
+  </ItemGroup>
+
+</Project>
