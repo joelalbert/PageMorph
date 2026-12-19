@@ -86,7 +86,6 @@
                 <ComboBox x:Name="LangBox" Width="130" IsEditable="True" Margin="0,0,16,6" />
                 <TextBlock Text="Threads" VerticalAlignment="Center" Margin="0,0,8,6" />
                 <ComboBox x:Name="ThreadsBox" Width="80" Margin="0,0,16,6" />
-                <CheckBox x:Name="KeepBox" Content="Keep line breaks" Margin="0,0,16,6" />
                 <CheckBox x:Name="ImgOcrBox" Content="Make searchable (OCR)" Margin="0,0,16,6" />
             </WrapPanel>
 

@@ -225,12 +225,12 @@ public static class Ocr
     }
 
     /// <summary>
-    /// OCR the given pages in parallel. asPdf = false: result is UTF-8 text; true: a one-page PDF
+    /// OCR the given pages in parallel. asPdf = false: result is UTF-8 text or TSV; true: a one-page PDF
     /// (page picture + invisible text). Pages are rendered one at a time (PDFium is single-threaded)
     /// and handed to a pool of Tesseract processes; each result goes to onResult as soon as it is ready.
     /// </summary>
     public static void Run(Ctx c, string pdfPath, string? password, IList<int> pages, bool asPdf,
-                           Action<int, byte[]> onResult, Action<int, int>? onDone = null)
+                           Action<int, byte[]> onResult, Action<int, int>? onDone = null, bool tsv = false)
     {
         Need(c.O.Lang);
         const int dpi = 300;
@@ -273,7 +273,11 @@ public static class Ocr
                         byte[] result;
                         var limit = TimeSpan.FromSeconds(300);
                         if (!asPdf)
-                            result = RunProcess([input, "stdout", "-l", c.O.Lang, "--dpi", dpi.ToString()], abort.Token, limit, single);
+                        {
+                            var args = new List<string> { input, "stdout", "-l", c.O.Lang, "--dpi", dpi.ToString() };
+                            if (tsv) args.Add("tsv");
+                            result = RunProcess(args, abort.Token, limit, single);
+                        }
                         else
                         {
                             string baseName = Path.Combine(td, $"o{page}");

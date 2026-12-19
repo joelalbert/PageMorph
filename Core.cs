@@ -28,7 +28,6 @@ public sealed class Options
     public string OcrMode = "Auto";     // Auto | Force OCR | Off
     public string Lang = "eng";
     public int Threads;                  // 0 = auto
-    public bool KeepBreaks;
     public string ModeA = "";            // per-task choice (see MainForm.Cfg)
     public string SpecB = "";            // per-task text (page list, dpi, name ...)
     public bool Combine = true;          // images -> one PDF

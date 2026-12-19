@@ -1,12 +1,16 @@
 using System.IO;
 using System.Text.RegularExpressions;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
 using PDFtoImage;
 using UglyToad.PdfPig;
-using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
+using UglyToad.PdfPig.Content;
+using A = DocumentFormat.OpenXml.Drawing;
+using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
+using WP = DocumentFormat.OpenXml.Drawing.Wordprocessing;
 using W = DocumentFormat.OpenXml.Wordprocessing;
 
 namespace PageMorph;
@@ -51,26 +55,369 @@ public static class Tasks
         return [final];
     }
 
-    static void WriteDocx(string path, List<string> pages, bool keepBreaks)
+    sealed record PositionedGlyph(string Text, double X, double Right, double Top, double Height,
+                                  double FontSize, string FontName, bool Bold, bool Italic, string Color);
+    sealed record PositionedImage(byte[] Png, double X, double Top, double Width, double Height);
+    sealed class PositionedLine(double top, double height, List<PositionedGlyph> glyphs)
+    {
+        public double Top { get; set; } = top;
+        public double Height { get; set; } = height;
+        public List<PositionedGlyph> Glyphs { get; } = glyphs;
+        public List<PositionedImage> Images { get; } = [];
+    }
+    sealed class PositionedPage(double width, double height)
+    {
+        public double Width { get; } = width;
+        public double Height { get; } = height;
+        public List<PositionedLine> Lines { get; } = [];
+        public List<PositionedImage> Images { get; } = [];
+        public int SkippedImages { get; set; }
+    }
+    sealed record PositionedItem(double Top, double Left, PositionedLine? Line, PositionedImage? Image);
+    sealed record PositionedFragment(double X, PositionedGlyph? Glyph, PositionedImage? Image);
+
+    static string PdfFontName(string name, out bool bold, out bool italic)
+    {
+        name = Regex.Replace(name ?? "", @"^[A-Z]{6}\+", "");
+        bold = Regex.IsMatch(name, "bold|black|demi|heavy", RegexOptions.IgnoreCase);
+        italic = Regex.IsMatch(name, "italic|oblique", RegexOptions.IgnoreCase);
+        if (name.Contains("TimesNewRoman", StringComparison.OrdinalIgnoreCase)) return "Times New Roman";
+        if (name.Contains("Arial", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Helvetica", StringComparison.OrdinalIgnoreCase)) return "Arial";
+        if (name.Contains("Courier", StringComparison.OrdinalIgnoreCase)) return "Courier New";
+        name = Regex.Replace(name, @"(MT|PS|Identity-H)$", "", RegexOptions.IgnoreCase);
+        return string.IsNullOrWhiteSpace(name) ? "Arial" : name;
+    }
+
+    static string PdfColor(Letter letter)
+    {
+        try
+        {
+            var rgb = letter.Color.ToRGBValues();
+            return string.Concat(
+                ((int)Math.Round(Math.Clamp(rgb.Item1, 0, 1) * 255)).ToString("X2"),
+                ((int)Math.Round(Math.Clamp(rgb.Item2, 0, 1) * 255)).ToString("X2"),
+                ((int)Math.Round(Math.Clamp(rgb.Item3, 0, 1) * 255)).ToString("X2"));
+        }
+        catch (NotSupportedException) { return "000000"; }
+    }
+
+    static PositionedPage ReadPositionedPage(UglyToad.PdfPig.Content.Page page)
+    {
+        int rotation = page.Rotation.Value % 360;
+        bool quarterTurn = rotation is 90 or 270;
+        var crop = page.CropBox.Bounds;
+        double cropWidth = crop.Width, cropHeight = crop.Height;
+        var result = new PositionedPage(quarterTurn ? cropHeight : cropWidth,
+            quarterTurn ? cropWidth : cropHeight);
+        if (rotation != 0) return result;
+        var lines = new List<(double Baseline, double Size, List<PositionedGlyph> Glyphs)>();
+        var letters = page.Letters
+            .Where(l => !string.IsNullOrEmpty(l.Value) && l.Value.Any(ch => !char.IsControl(ch)))
+            .Select(l =>
+            {
+                string font = PdfFontName(l.FontName ?? "", out bool bold, out bool italic);
+                double size = Math.Clamp((double)l.PointSize, 4, 96);
+                double x = Math.Min(l.StartBaseLine.X, l.EndBaseLine.X);
+                double right = Math.Max(l.StartBaseLine.X, l.EndBaseLine.X);
+                double top = crop.Top - l.GlyphRectangle.Top;
+                double height = Math.Max(0.5, l.GlyphRectangle.Height);
+                return (Letter: l, X: x, Right: right, Top: top, Height: height,
+                        Baseline: l.StartBaseLine.Y, Size: size, Font: font, Bold: bold,
+                        Italic: italic, Color: PdfColor(l));
+            })
+            .OrderByDescending(x => x.Baseline)
+            .ThenBy(x => x.X);
+
+        foreach (var item in letters)
+        {
+            var line = lines.LastOrDefault();
+            double tolerance = Math.Max(1.0, Math.Min(item.Size, line.Size == 0 ? item.Size : line.Size) * 0.35);
+            if (line.Glyphs == null || Math.Abs(line.Baseline - item.Baseline) > tolerance)
+            {
+                line = (item.Baseline, item.Size, []);
+                lines.Add(line);
+            }
+            line.Glyphs.Add(new PositionedGlyph(Control.Replace(item.Letter.Value, ""), item.X, item.Right,
+                item.Top, item.Height, item.Size, item.Font, item.Bold, item.Italic, item.Color));
+        }
+
+        foreach (var line in lines.Where(x => x.Glyphs.Count > 0))
+        {
+            var glyphs = line.Glyphs.OrderBy(x => x.X).ToList();
+            result.Lines.Add(new PositionedLine(glyphs.Min(x => x.Top),
+                Math.Max(line.Size, glyphs.Max(x => x.Height)), glyphs));
+        }
+
+        foreach (var image in page.GetImages())
+        {
+            if (!image.TryGetPng(out var png) || png.Length == 0)
+            {
+                result.SkippedImages++;
+                continue;
+            }
+            result.Images.Add(new PositionedImage(png, image.Bounds.Left - crop.Left,
+                crop.Top - image.Bounds.Top, image.Bounds.Width, image.Bounds.Height));
+        }
+        return result;
+    }
+
+    static PositionedPage ReadOcrPage(byte[] tsv, double width, double height)
+    {
+        var result = new PositionedPage(width, height);
+        var rows = new Dictionary<(int Block, int Paragraph, int Line), List<PositionedGlyph>>();
+        using var reader = new StringReader(System.Text.Encoding.UTF8.GetString(tsv));
+        _ = reader.ReadLine();
+        while (reader.ReadLine() is { } row)
+        {
+            string[] fields = row.Split('\t', 12);
+            if (fields.Length < 12 || fields[0] != "5" ||
+                !double.TryParse(fields[6], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double left) ||
+                !double.TryParse(fields[7], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double top) ||
+                !double.TryParse(fields[8], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double w) ||
+                !double.TryParse(fields[9], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double h) ||
+                !int.TryParse(fields[2], out int block) ||
+                !int.TryParse(fields[3], out int paragraph) ||
+                !int.TryParse(fields[4], out int line) ||
+                string.IsNullOrWhiteSpace(fields[11])) continue;
+
+            const double pointsPerPixel = 72.0 / 300.0;
+            double x = left * pointsPerPixel, y = top * pointsPerPixel;
+            double fontSize = Math.Clamp(h * pointsPerPixel * 0.9, 4, 96);
+            var key = (block, paragraph, line);
+            if (!rows.TryGetValue(key, out var glyphs)) rows[key] = glyphs = [];
+            glyphs.Add(new PositionedGlyph(Control.Replace(fields[11], ""), x,
+                (left + w) * pointsPerPixel, y, h * pointsPerPixel, fontSize,
+                "Arial", false, false, "000000"));
+        }
+
+        var extracted = rows.Values.Where(x => x.Count > 0)
+            .Select(glyphs =>
+            {
+                var ordered = glyphs.OrderBy(x => x.X).ToList();
+                return new PositionedLine(ordered.Min(x => x.Top),
+                    Math.Max(4, ordered.Max(x => x.FontSize)), ordered);
+            })
+            .OrderBy(line => line.Top).ToList();
+        foreach (var line in extracted)
+        {
+            var previous = result.Lines.LastOrDefault();
+            double tolerance = previous == null ? 0 : Math.Max(2, Math.Min(previous.Height, line.Height) * 0.35);
+            if (previous != null && Math.Abs(previous.Top - line.Top) <= tolerance)
+            {
+                var glyphs = previous.Glyphs.Concat(line.Glyphs).OrderBy(x => x.X).ToList();
+                result.Lines[^1] = new PositionedLine(Math.Min(previous.Top, line.Top),
+                    Math.Max(previous.Height, line.Height), glyphs);
+            }
+            else result.Lines.Add(line);
+        }
+        return result;
+    }
+
+    static W.Run TextRun(PositionedGlyph glyph)
+    {
+        var properties = new W.RunProperties(
+            new W.RunFonts { Ascii = glyph.FontName, HighAnsi = glyph.FontName, EastAsia = glyph.FontName });
+        if (glyph.Bold) properties.Append(new W.Bold());
+        if (glyph.Italic) properties.Append(new W.Italic());
+        properties.Append(new W.Color { Val = glyph.Color },
+            new W.FontSize { Val = Math.Clamp((int)Math.Round(glyph.FontSize * 2), 8, 192).ToString() });
+        return new W.Run(properties, new W.Text(glyph.Text)
+        { Space = SpaceProcessingModeValues.Preserve });
+    }
+
+    static bool SameStyle(PositionedGlyph a, PositionedGlyph b) =>
+        a.FontName == b.FontName && a.Bold == b.Bold && a.Italic == b.Italic &&
+        a.Color == b.Color && Math.Abs(a.FontSize - b.FontSize) < 0.01;
+
+    static W.Run ImageRun(MainDocumentPart main, PositionedImage image, uint id)
+    {
+        var part = main.AddImagePart(ImagePartType.Png);
+        using (var stream = new MemoryStream(image.Png)) part.FeedData(stream);
+        string relationship = main.GetIdOfPart(part);
+        long cx = Math.Max(1, (long)(image.Width * 12700));
+        long cy = Math.Max(1, (long)(image.Height * 12700));
+        return new W.Run(new W.Drawing(new WP.Inline(
+            new WP.Extent { Cx = cx, Cy = cy },
+            new WP.EffectExtent { LeftEdge = 0, TopEdge = 0, RightEdge = 0, BottomEdge = 0 },
+            new WP.DocProperties { Id = id, Name = $"PDF image {id}" },
+            new WP.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+            new A.Graphic(new A.GraphicData(new PIC.Picture(
+                new PIC.NonVisualPictureProperties(
+                    new PIC.NonVisualDrawingProperties { Id = id, Name = $"PDF image {id}" },
+                    new PIC.NonVisualPictureDrawingProperties()),
+                new PIC.BlipFill(new A.Blip { Embed = relationship }, new A.Stretch(new A.FillRectangle())),
+                new PIC.ShapeProperties(
+                    new A.Transform2D(new A.Offset { X = 0, Y = 0 }, new A.Extents { Cx = cx, Cy = cy }),
+                    new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle })))
+            { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" }))
+        { DistanceFromTop = 0U, DistanceFromBottom = 0U, DistanceFromLeft = 0U, DistanceFromRight = 0U }));
+    }
+
+    static void WritePositionedDocx(string path, List<PositionedPage> pages)
     {
         using var d = WordprocessingDocument.Create(path, DocumentFormat.OpenXml.WordprocessingDocumentType.Document);
         var main = d.AddMainDocumentPart();
         main.Document = new W.Document(new W.Body());
         var body = main.Document.Body!;
-        void Para(string s) => body.Append(new W.Paragraph(new W.Run(
-            new W.Text(s) { Space = DocumentFormat.OpenXml.SpaceProcessingModeValues.Preserve })));
-        for (int i = 0; i < pages.Count; i++)
+        uint imageId = 1;
+
+        for (int pageIndex = 0; pageIndex < pages.Count; pageIndex++)
         {
-            if (i > 0) body.Append(new W.Paragraph(new W.Run(new W.Break { Type = W.BreakValues.Page })));
-            string text = Control.Replace(pages[i], "");
-            if (keepBreaks)
-                foreach (var line in text.Split('\n')) Para(line.TrimEnd('\r'));
-            else
-                foreach (var block in Regex.Split(text, @"\n\s*\n"))
+            var page = pages[pageIndex];
+            double scale = Math.Min(1, 1584 / Math.Max(page.Width, page.Height));
+            var separateImages = new List<PositionedImage>();
+            foreach (var image in page.Images)
+            {
+                var line = page.Lines
+                    .Where(line => Math.Abs(image.Top - line.Top) <= Math.Max(3, line.Height * 0.5) &&
+                                   image.Height <= Math.Max(24, line.Height * 2))
+                    .OrderBy(line => Math.Abs(image.Top - line.Top))
+                    .FirstOrDefault();
+                if (line == null) separateImages.Add(image);
+                else
                 {
-                    var joined = string.Join(" ", block.Split('\n').Select(l => l.Trim())).Trim();
-                    if (joined.Length > 0) Para(joined);
+                    line.Images.Add(image);
+                    line.Top = Math.Min(line.Top, image.Top);
+                    line.Height = Math.Max(line.Height, image.Height);
                 }
+            }
+            var items = page.Lines.Select(line =>
+                    new PositionedItem(line.Top, Math.Min(line.Glyphs[0].X,
+                        line.Images.Count == 0 ? double.MaxValue : line.Images.Min(image => image.X)), line, null))
+                .Concat(separateImages.Select(image =>
+                    new PositionedItem(image.Top, image.X, null, image)))
+                .OrderBy(item => item.Top).ThenBy(item => item.Left).ToList();
+            double previousBottom = 0;
+            W.Paragraph? last = null;
+
+            foreach (var item in items)
+            {
+                var paragraph = new W.Paragraph();
+                double left = Math.Clamp(item.Left * scale, 0, Math.Max(0, page.Width * scale - 1));
+                double fontSize = item.Line?.Glyphs.Average(g => g.FontSize) * scale ?? 10;
+                double height = (item.Line?.Height ?? item.Image!.Height) * scale;
+                double before = Math.Max(0, item.Top * scale - previousBottom);
+                paragraph.ParagraphProperties = new W.ParagraphProperties(
+                    new W.SpacingBetweenLines
+                    {
+                        Before = ((int)Math.Round(before * 20)).ToString(),
+                        After = "0",
+                        Line = Math.Max(20, (int)Math.Round(height * 20)).ToString(),
+                        LineRule = W.LineSpacingRuleValues.Exact
+                    },
+                    new W.Indentation { Left = ((int)Math.Round(left * 20)).ToString() });
+
+                if (item.Line is { } line)
+                {
+                    var fragments = line.Glyphs
+                        .Select(glyph => new PositionedFragment(glyph.X, glyph, null))
+                        .Concat(line.Images.Select(image => new PositionedFragment(image.X, null, image)))
+                        .OrderBy(fragment => fragment.X).ToList();
+                    var tabs = new W.Tabs();
+                    double previousRight = left;
+                    foreach (var fragment in fragments)
+                    {
+                        double gap = fragment.X * scale - previousRight;
+                        if (gap > Math.Max(24, fontSize * 3))
+                        {
+                            tabs.Append(new W.TabStop
+                            {
+                                Val = W.TabStopValues.Left,
+                                Position = Math.Max(1, (int)Math.Round(fragment.X * scale * 20))
+                            });
+                        }
+                        double right = fragment.Glyph?.Right ?? (fragment.Image!.X + fragment.Image.Width);
+                        previousRight = Math.Max(previousRight, right * scale);
+                    }
+                    if (tabs.ChildElements.Count > 0)
+                        paragraph.ParagraphProperties.InsertBefore(tabs,
+                            paragraph.ParagraphProperties.GetFirstChild<W.SpacingBetweenLines>());
+
+                    previousRight = left;
+                    PositionedGlyph? runStyle = null;
+                    var runText = new System.Text.StringBuilder();
+                    void FlushRun()
+                    {
+                        if (runStyle == null || runText.Length == 0) return;
+                        paragraph.Append(TextRun(runStyle with { Text = runText.ToString() }));
+                        runStyle = null;
+                        runText.Clear();
+                    }
+                    foreach (var fragment in fragments)
+                    {
+                        double gap = fragment.X * scale - previousRight;
+                        bool tab = gap > Math.Max(24, fontSize * 3);
+                        var glyph = fragment.Glyph;
+                        bool space = !tab && glyph != null &&
+                                     gap > Math.Max(1, Math.Min(glyph.FontSize * scale, fontSize) * 0.18) &&
+                                     previousRight > left && glyph.Text.Length > 0 && !char.IsWhiteSpace(glyph.Text[0]);
+                        if ((runStyle != null && glyph != null && !SameStyle(runStyle, glyph)) || tab || fragment.Image != null)
+                            FlushRun();
+                        if (tab)
+                            paragraph.Append(new W.Run(new W.TabChar()));
+                        else if (space) runText.Append(' ');
+                        if (glyph != null)
+                        {
+                            if (runStyle == null) runStyle = glyph;
+                            runText.Append(glyph.Text);
+                            previousRight = Math.Max(previousRight, glyph.Right * scale);
+                        }
+                        else
+                        {
+                            var image = fragment.Image!;
+                            paragraph.Append(ImageRun(main, image with
+                            {
+                                X = image.X * scale,
+                                Top = image.Top * scale,
+                                Width = image.Width * scale,
+                                Height = image.Height * scale
+                            }, imageId++));
+                            previousRight = Math.Max(previousRight, (image.X + image.Width) * scale);
+                        }
+                    }
+                    FlushRun();
+                }
+                else
+                {
+                    var image = item.Image!;
+                    paragraph.Append(ImageRun(main, image with
+                    {
+                        X = image.X * scale,
+                        Top = image.Top * scale,
+                        Width = image.Width * scale,
+                        Height = image.Height * scale
+                    }, imageId++));
+                    previousBottom = Math.Max(previousBottom, item.Top * scale + image.Height * scale);
+                }
+
+                body.Append(paragraph);
+                last = paragraph;
+                if (item.Line != null) previousBottom = Math.Max(previousBottom, item.Top * scale + height);
+            }
+
+            if (last == null)
+            {
+                last = new W.Paragraph();
+                body.Append(last);
+            }
+            bool morePages = pageIndex + 1 < pages.Count;
+            last.ParagraphProperties ??= new W.ParagraphProperties();
+            var section = new W.SectionProperties();
+            if (morePages) section.Append(new W.SectionType { Val = W.SectionMarkValues.NextPage });
+            section.Append(
+                new W.PageSize
+                {
+                    Width = (uint)Math.Clamp(Math.Round(page.Width * scale * 20), 1, 31680),
+                    Height = (uint)Math.Clamp(Math.Round(page.Height * scale * 20), 1, 31680),
+                    Orient = page.Width > page.Height ? W.PageOrientationValues.Landscape : W.PageOrientationValues.Portrait
+                },
+                new W.PageMargin { Top = 0, Right = 0, Bottom = 0, Left = 0, Header = 0, Footer = 0, Gutter = 0 });
+            last.ParagraphProperties.Append(section);
         }
         main.Document.Save();
     }
@@ -84,50 +431,85 @@ public static class Tasks
         if (pw != null) c.Log("  note: the source is protected; the result is not");
 
         var kinds = Classify(src, pw);
-        var scans = Enumerable.Range(0, n).Where(i => kinds[i] == "scan").ToList();
-        var digital = Enumerable.Range(0, n).Where(i => kinds[i] == "text").ToList();
-        bool few = digital.Count > 0 && scans.Count <= 0.2 * (scans.Count + digital.Count);
 
-        // Digital PDF (or only a few picture pages): let Word re-flow it, keeping tables and columns
-        if (o.OcrMode != "Force OCR" && (o.OcrMode == "Off" || scans.Count == 0 || few))
+        var layouts = new PositionedPage[n];
+        var rotated = new bool[n];
+        var vectorArtwork = new bool[n];
+        var vectorOnly = new bool[n];
+
+        c.Log($"  extracting positioned text and graphics from {n} page(s)");
+        using (var pig = UglyToad.PdfPig.PdfDocument.Open(src,
+            new ParsingOptions { UseLenientParsing = true, Passwords = pw == null ? new() : new() { pw } }))
         {
-            c.Log($"  opening {n} page(s) in Microsoft Word (a Word window will appear; large PDFs can take minutes)");
-            if (scans.Count > 0 && o.OcrMode == "Auto")
-                c.Log($"  note: {scans.Count} image-only page(s) stay pictures; use Force OCR to read them as text");
-            string source = src, unlocked = "";
-            if (pw != null)
+            for (int i = 0; i < n; i++)
             {
-                unlocked = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.pdf");
-                using var copy = Util.CloneDoc(doc);
-                copy.Save(unlocked);
-                source = unlocked;
+                c.Ct.ThrowIfCancellationRequested();
+                var page = pig.GetPage(i + 1);
+                rotated[i] = page.Rotation.Value % 360 != 0;
+                vectorArtwork[i] = page.Operations.Any(operation => operation.Operator is "S" or "f" or "B" or "re");
+                vectorOnly[i] = page.Letters.Count == 0 && vectorArtwork[i];
+                layouts[i] = ReadPositionedPage(page);
+                if (kinds[i] == "scan" || vectorOnly[i])
+                {
+                    layouts[i].Lines.Clear();
+                    layouts[i].Images.Clear();
+                }
+                c.Progress(0.15 * (i + 1) / n);
             }
-            try { Util.Staged(final, tmp => { c.Office.PdfToDocx(source, tmp, c.Ct); c.Log("  Word finished"); }); }
-            finally { if (unlocked.Length > 0) try { File.Delete(unlocked); } catch { } }
-            return [final];
         }
-
-        // Mostly scanned, or Force OCR: OCR page by page and write a plain .docx
-        var need = Enumerable.Range(0, n).Where(i => (o.OcrMode == "Force OCR" && kinds[i] != "blank") ||
-                                                     (o.OcrMode == "Auto" && kinds[i] == "scan")).ToList();
-        var texts = new string[n];
-        for (int i = 0; i < n; i++) texts[i] = "";
-
+        var need = Enumerable.Range(0, n).Where(i =>
+            (o.OcrMode == "Force OCR" && kinds[i] != "blank" && !vectorOnly[i]) ||
+            (o.OcrMode == "Auto" && kinds[i] != "blank" && !vectorOnly[i] &&
+             (kinds[i] == "scan" || rotated[i]))).ToList();
         if (need.Count > 0)
         {
-            c.Log($"  running OCR ({o.Lang}) on {need.Count} page(s) with {c.Workers} thread(s)");
-            Ocr.Run(c, src, pw, need, false, (i, data) => texts[i] = System.Text.Encoding.UTF8.GetString(data),
-                    (k, t) => c.Progress(0.9 * k / t));
+            c.Log($"  recognizing positioned text with OCR ({o.Lang}) on {need.Count} page(s) with {c.Workers} thread(s)");
+            c.Log("  note: OCR output keeps editable recognized text, not the original scanned page background; choose OCR Off to retain those pages as images");
+            Ocr.Run(c, src, pw, need, false, (i, data) =>
+                    layouts[i] = ReadOcrPage(data, layouts[i].Width, layouts[i].Height),
+                (k, t) => c.Progress(0.15 + 0.75 * k / t), tsv: true);
         }
-        var needSet = need.ToHashSet();
-        if (digital.Count > 0)
+
+        if (o.OcrMode == "Off")
         {
-            using var pig = UglyToad.PdfPig.PdfDocument.Open(src,
-                new ParsingOptions { UseLenientParsing = true, Passwords = pw == null ? new() : new() { pw } });
-            foreach (int i in digital.Where(i => !needSet.Contains(i)))
-                texts[i] = ContentOrderTextExtractor.GetText(pig.GetPage(i + 1));
+            for (int i = 0; i < n; i++)
+            {
+                if (kinds[i] != "scan" && !rotated[i] && !vectorOnly[i]) continue;
+                string image = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.png");
+                try
+                {
+                    Conversion.SavePng(image, src, i, pw, new RenderOptions { Dpi = 150 });
+                    layouts[i].Images.Clear();
+                    layouts[i].Lines.Clear();
+                    layouts[i].Images.Add(new PositionedImage(File.ReadAllBytes(image), 0, 0,
+                        layouts[i].Width, layouts[i].Height));
+                }
+                finally { try { File.Delete(image); } catch { } }
+            }
         }
-        Util.Staged(final, tmp => WriteDocx(tmp, texts.ToList(), o.KeepBreaks));
+
+        for (int i = 0; i < n; i++)
+        {
+            if (!vectorOnly[i] || o.OcrMode == "Off") continue;
+            string image = Path.Combine(Path.GetTempPath(), $"pm_{Guid.NewGuid():N}.png");
+            try
+            {
+                Conversion.SavePng(image, src, i, pw, new RenderOptions { Dpi = 150 });
+                layouts[i].Images.Add(new PositionedImage(File.ReadAllBytes(image), 0, 0,
+                    layouts[i].Width, layouts[i].Height));
+            }
+            finally { try { File.Delete(image); } catch { } }
+        }
+
+        int skippedImages = layouts.Sum(page => page.SkippedImages);
+        if (skippedImages > 0)
+            c.Log($"  note: {skippedImages} embedded image(s) could not be decoded by PdfPig and were omitted");
+        int vectorPages = Enumerable.Range(0, n).Count(i => vectorArtwork[i] && !vectorOnly[i]);
+        if (vectorPages > 0)
+            c.Log($"  note: vector artwork on {vectorPages} text page(s) is not recreated; text and decodable images are retained");
+
+        Util.Staged(final, tmp => WritePositionedDocx(tmp, layouts.ToList()));
+        c.Progress(1);
         return [final];
     }
 

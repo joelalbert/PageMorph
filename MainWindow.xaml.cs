@@ -109,7 +109,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         RefreshList();
 
         OcrPanel.Visibility = Vis(OcrTasks.Contains(key));
-        KeepBox.Visibility = Vis(key is "auto" or "pdf2word");
         ImgOcrBox.Visibility = Vis(key == "img2pdf");
         CombineBox.Visibility = Vis(key == "img2pdf");
         OcrModeBox.IsEnabled = key is "auto" or "pdf2word" or "searchable";
@@ -274,7 +273,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             OcrMode = OcrModeBox.SelectedItem as string ?? "Auto",
             Lang = LangBox.Text.Trim().Length > 0 ? LangBox.Text.Trim() : "eng",
             Threads = int.TryParse(ThreadsBox.SelectedItem as string, out var t) ? t : 0,
-            KeepBreaks = KeepBox.IsChecked == true, ModeA = OptABox.SelectedItem as string ?? "", SpecB = OptBBox.Text,
+            ModeA = OptABox.SelectedItem as string ?? "", SpecB = OptBBox.Text,
             Combine = CombineBox.IsChecked == true, SearchableImages = ImgOcrBox.IsChecked == true,
         };
     }
