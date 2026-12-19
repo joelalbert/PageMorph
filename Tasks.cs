@@ -649,7 +649,7 @@ public static class Tasks
 
         var layouts = new PositionedPage[n];
         var rotated = new bool[n];
-        int fallbackPages = 0, undecodableGraphicPages = 0;
+        int fallbackPages = 0, undecodablePages = 0;
 
         c.Log($"  extracting positioned text and graphics from {n} page(s)");
         using (var pig = UglyToad.PdfPig.PdfDocument.Open(src,
@@ -658,18 +658,34 @@ public static class Tasks
             for (int i = 0; i < n; i++)
             {
                 c.Ct.ThrowIfCancellationRequested();
-                var page = pig.GetPage(i + 1);
-                rotated[i] = page.Rotation.Value % 360 != 0;
-                bool hasUnmodeledGraphics = page.Operations.Any(operation =>
-                    PageGraphicsOperators.Contains(operation.Operator));
-                layouts[i] = ReadPositionedPage(page);
-                bool needsFallback = hasUnmodeledGraphics || layouts[i].SkippedImages > 0 ||
-                                     kinds[i] == "scan" || rotated[i];
-                if (needsFallback)
+                try
                 {
-                    layouts[i].FullPageFallback = RenderFullPageFallback(src, pw, i, layouts[i]);
+                    var page = pig.GetPage(i + 1);
+                    rotated[i] = page.Rotation.Value % 360 != 0;
+                    bool hasUnmodeledGraphics = page.Operations.Any(operation =>
+                        PageGraphicsOperators.Contains(operation.Operator));
+                    layouts[i] = ReadPositionedPage(page);
+                    bool needsFallback = hasUnmodeledGraphics || layouts[i].SkippedImages > 0 ||
+                                         kinds[i] == "scan" || rotated[i];
+                    if (needsFallback)
+                    {
+                        layouts[i].FullPageFallback = RenderFullPageFallback(src, pw, i, layouts[i]);
+                        fallbackPages++;
+                        if (layouts[i].SkippedImages > 0) undecodablePages++;
+                    }
+                }
+                catch (FormatException e) when (e.Message.Contains("Base-64", StringComparison.OrdinalIgnoreCase))
+                {
+                    var sourcePage = doc.Pages[i];
+                    double width = sourcePage.Width.Point, height = sourcePage.Height.Point;
+                    if (sourcePage.Rotate is 90 or 270) (width, height) = (height, width);
+                    layouts[i] = new PositionedPage(width, height)
+                    {
+                        FullPageFallback = RenderFullPageFallback(src, pw, i, new PositionedPage(width, height))
+                    };
                     fallbackPages++;
-                    if (layouts[i].SkippedImages > 0) undecodableGraphicPages++;
+                    undecodablePages++;
+                    c.Log($"  page {i + 1}: PDF text/graphics extraction encountered invalid Base-64 data; preserving the page with a full-page render");
                 }
                 c.Progress(0.15 * (i + 1) / n);
             }
@@ -688,8 +704,8 @@ public static class Tasks
 
         if (fallbackPages > 0)
             c.Log($"  {fallbackPages} page(s) use a 300 DPI full-page visual fallback to retain all graphics; their content is not individually editable");
-        if (undecodableGraphicPages > 0)
-            c.Log($"  full-page rendering retained all visual content on {undecodableGraphicPages} page(s) with graphics PdfPig could not decode");
+        if (undecodablePages > 0)
+            c.Log($"  full-page rendering retained all visual content on {undecodablePages} page(s) containing data PdfPig could not decode");
         int tables = layouts.Sum(page => FindTables(page.Lines, out _).Count);
         c.Log(tables > 0
             ? $"  reconstructed {tables} aligned table(s) as editable Word tables"
