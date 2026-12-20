@@ -90,9 +90,9 @@ public static class Tasks
         // Digital PDF (or only a few picture pages): let Word re-flow it, keeping tables and columns
         if (o.OcrMode != "Force OCR" && (o.OcrMode == "Off" || scans.Count == 0 || few))
         {
-            var helper = Pdf2DocxHelper.Find();
+            var helper = Pdf2DocxHelper.Find(c.Log);
             if (helper != null) c.Log("  converting with pdf2docx (layout preserved)");
-            else c.Log($"  pdf2docx-helper.exe not found next to PageMorph.exe; using Microsoft Word for {n} page(s) (layout may differ)");
+            else c.Log($"  the pdf2docx helper is not included in this build; using Microsoft Word for {n} page(s) (layout may differ)");
             if (scans.Count > 0 && o.OcrMode == "Auto")
                 c.Log($"  note: {scans.Count} image-only page(s) stay pictures; use Force OCR to read them as text");
             string source = src, unlocked = "";
