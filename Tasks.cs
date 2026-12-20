@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text.RegularExpressions;
 using DocumentFormat.OpenXml.Packaging;
 using PdfSharp.Drawing;
@@ -91,7 +90,9 @@ public static class Tasks
         // Digital PDF (or only a few picture pages): let Word re-flow it, keeping tables and columns
         if (o.OcrMode != "Force OCR" && (o.OcrMode == "Off" || scans.Count == 0 || few))
         {
-            c.Log($"  opening {n} page(s) in Microsoft Word (a Word window will appear; large PDFs can take minutes)");
+            var helper = Pdf2DocxHelper.Find();
+            if (helper != null) c.Log("  converting with pdf2docx (layout preserved)");
+            else c.Log($"  pdf2docx-helper.exe not found next to PageMorph.exe; using Microsoft Word for {n} page(s) (layout may differ)");
             if (scans.Count > 0 && o.OcrMode == "Auto")
                 c.Log($"  note: {scans.Count} image-only page(s) stay pictures; use Force OCR to read them as text");
             string source = src, unlocked = "";
@@ -102,7 +103,14 @@ public static class Tasks
                 copy.Save(unlocked);
                 source = unlocked;
             }
-            try { Util.Staged(final, tmp => { c.Office.PdfToDocx(source, tmp, c.Ct); c.Log("  Word finished"); }); }
+            try
+            {
+                Util.Staged(final, tmp =>
+                {
+                    if (helper != null) Pdf2DocxHelper.Run(helper, source, tmp, c.Ct, f => c.Progress(f));
+                    else { c.Office.PdfToDocx(source, tmp, c.Ct); c.Log("  Word finished"); }
+                });
+            }
             finally { if (unlocked.Length > 0) try { File.Delete(unlocked); } catch { } }
             return [final];
         }
