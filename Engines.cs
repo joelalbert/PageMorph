@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -299,5 +298,48 @@ public static class Ocr
             throw real is AggregateException ? e : real;
         }
         finally { try { Directory.Delete(td, true); } catch { } }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// pdf2docx, run as a separate helper program (pdf2docx-helper.exe, kept next to PageMorph.exe)
+// ---------------------------------------------------------------------------------------------
+public static class Pdf2DocxHelper
+{
+    public static string? Find()
+    {
+        string dir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        string p = Path.Combine(dir, "pdf2docx-helper.exe");
+        return File.Exists(p) ? p : null;
+    }
+
+    public static void Run(string exe, string src, string dst, CancellationToken ct, Action<double> progress)
+    {
+        var psi = new ProcessStartInfo(exe)
+        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        psi.ArgumentList.Add(src);
+        psi.ArgumentList.Add(dst);
+        using var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEndAsync();
+        p.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is { } line && line.StartsWith("PROGRESS ") &&
+                double.TryParse(line.AsSpan(9), System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out var f))
+                progress(f);
+        };
+        p.BeginOutputReadLine();
+        var sw = Stopwatch.StartNew();
+        while (!p.WaitForExit(200))
+        {
+            if (ct.IsCancellationRequested) { try { p.Kill(true); } catch { } throw new OperationCanceledException(ct); }
+            if (sw.Elapsed > TimeSpan.FromMinutes(60)) { try { p.Kill(true); } catch { } throw new TimeoutException("pdf2docx took longer than 60 minutes"); }
+        }
+        p.WaitForExit();   // let the last output lines arrive
+        if (p.ExitCode != 0)
+        {
+            string msg = err.Result.Trim();
+            throw new InvalidOperationException("pdf2docx failed: " + (msg.Length > 0 ? msg : $"exit code {p.ExitCode}"));
+        }
     }
 }
