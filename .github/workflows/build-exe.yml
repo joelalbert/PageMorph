@@ -98,7 +98,7 @@ jobs:
             $upx = Split-Path (Get-Command upx).Source
             $args += @("--upx-dir", $upx,
                        "--upx-exclude", "vcruntime140.dll", "--upx-exclude", "vcruntime140_1.dll",
-                       "--upx-exclude", "ucrtbase.dll", "--upx-exclude", "python312.dll")
+                       "--upx-exclude", "ucrtbase.dll", "--upx-exclude", "python315.dll")
           } else { $args += "--noupx" }
           pyinstaller @args "${{ steps.main.outputs.path }}"
           if (-not (Test-Path dist/PageMorph/PageMorph.exe)) { throw "PageMorph.exe was not built" }
