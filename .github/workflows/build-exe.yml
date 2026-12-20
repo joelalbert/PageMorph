@@ -1,92 +1,184 @@
-name: Build Windows EXE
+name: Build PageMorph (Python)
 
 on:
   push:
-    tags: ["v*"]            # e.g. git tag v1.0.0 && git push --tags  -> build + GitHub Release
-  workflow_dispatch:        # manual run from the Actions tab
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      use_upx:
+        description: "Compress DLLs with UPX (smaller, but may trigger antivirus warnings; test it)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write           # needed to attach the exe to a GitHub Release
-
-env:
-  SCRIPT_FILE: doc_pdf_converter.py   # must match the script's name in your repo root
-  ICON_FILE: pagemorph.ico             # must exist in your repo root
-  APP_NAME: PageMorph
+  contents: write           # needed only to attach files to a GitHub Release
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
 
     steps:
-      - name: Check out repository
+      - name: Check out
         uses: actions/checkout@v4
-
-      - name: Verify required files are in the repository
-        run: |
-          foreach ($f in $env:SCRIPT_FILE, $env:ICON_FILE) {
-            if (-not (Test-Path $f)) {
-              Write-Host "Files in the repository root:"
-              Get-ChildItem -Name
-              throw "Missing '$f' in the repository root (case-sensitive name; make sure it is committed and pushed)."
-            }
-          }
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
-      - name: Install Python dependencies
+      - name: Install packages
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2 pdf2docx
+          python -m pip install customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2 pdf2docx pyinstaller
 
-      # Tesseract is NOT bundled: the app looks for it on the PATH / default install
-      # folder at run time and warns the user to install it if it is missing.
-
-      - name: Build EXE with PyInstaller
+      - name: Find the main script
+        id: main
+        shell: pwsh
         run: |
-          $pyArgs = @(
-            "--noconfirm", "--onefile", "--windowed",
-            "--name", $env:APP_NAME,
-            "--icon", $env:ICON_FILE,
-            "--add-data", "$env:ICON_FILE;.",
+          $hit = Get-ChildItem -Recurse -Filter *.py |
+                 Select-String -Pattern 'APP_TITLE = "PageMorph"' -List | Select-Object -First 1
+          if (-not $hit) { throw 'Could not find the main script (the file containing APP_TITLE = "PageMorph").' }
+          Write-Host "Main script: $($hit.Path)"
+          "path=$($hit.Path)" >> $env:GITHUB_OUTPUT
+
+      # Makes pdf2docx load only when a PDF -> Word conversion needs it (faster start-up).
+      # Applied to the build's copy of the script only; your repository file is not changed.
+      - name: Apply speed patch
+        shell: python
+        run: |
+          path = r"${{ steps.main.outputs.path }}"
+          text = open(path, encoding="utf-8").read()
+
+          OLD_IMPORT = '''try:  # optional: layout-preserving PDF -> Word (makes the exe much larger)
+              from pdf2docx import Converter as Pdf2DocxConverter
+
+              HAS_PDF2DOCX = True
+          except ImportError:
+              HAS_PDF2DOCX = False
+          '''
+          NEW_IMPORT = '''try:  # optional: layout-preserving PDF -> Word; imported when first used (faster start-up)
+              import importlib.util as _ilu
+
+              HAS_PDF2DOCX = _ilu.find_spec("pdf2docx") is not None
+          except Exception:
+              HAS_PDF2DOCX = False
+          '''
+          OLD_USE = "                    cv = Pdf2DocxConverter(str(source))\n"
+          NEW_USE = ("                    from pdf2docx import Converter as Pdf2DocxConverter  # slow import: done only now\n"
+                     "                    cv = Pdf2DocxConverter(str(source))\n")
+
+          if "slow import: done only now" in text:
+              print("Already patched; nothing to do.")
+          elif OLD_IMPORT in text and OLD_USE in text:
+              open(path, "w", encoding="utf-8").write(text.replace(OLD_IMPORT, NEW_IMPORT).replace(OLD_USE, NEW_USE))
+              print("Speed patch applied.")
+          else:
+              print("::warning::Speed patch skipped: the script differs from the expected version. The build continues without it.")
+
+      - name: Install UPX (optional)
+        if: ${{ inputs.use_upx == true }}
+        run: choco install upx -y --no-progress
+
+      # --onedir: a folder that starts at once (a single-file exe unpacks itself on every launch).
+      - name: Build with PyInstaller
+        shell: pwsh
+        run: |
+          $args = @(
+            "--noconfirm", "--clean", "--onedir", "--windowed", "--name", "PageMorph",
             "--collect-all", "customtkinter",
             "--collect-all", "tkinterdnd2",
-            "--collect-all", "pymupdf",
             "--collect-all", "pdf2docx",
-            "--collect-data", "docx",
-            "--hidden-import", "pythoncom",
-            "--hidden-import", "pywintypes",
-            "--hidden-import", "win32com.client"
+            # modules the program never uses; leaving them out only shrinks the build
+            "--exclude-module", "matplotlib", "--exclude-module", "scipy", "--exclude-module", "pandas",
+            "--exclude-module", "IPython", "--exclude-module", "pytest", "--exclude-module", "setuptools",
+            "--exclude-module", "pip"
           )
+          if ("${{ inputs.use_upx }}" -eq "true") {
+            $upx = Split-Path (Get-Command upx).Source
+            $args += @("--upx-dir", $upx,
+                       "--upx-exclude", "vcruntime140.dll", "--upx-exclude", "vcruntime140_1.dll",
+                       "--upx-exclude", "ucrtbase.dll", "--upx-exclude", "python312.dll")
+          } else { $args += "--noupx" }
+          pyinstaller @args "${{ steps.main.outputs.path }}"
+          if (-not (Test-Path dist/PageMorph/PageMorph.exe)) { throw "PageMorph.exe was not built" }
 
-          pyinstaller @pyArgs $env:SCRIPT_FILE
-          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit code $LASTEXITCODE). The error is in the log lines above." }
+      - name: Size report before trimming
+        shell: pwsh
+        run: |
+          $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host ("Folder total before trimming: {0:N1} MB" -f ($t / 1MB))
 
-          Get-ChildItem dist | Select-Object Name, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}
+      # OpenCV ships a ~25 MB video (FFmpeg) library. pdf2docx only uses OpenCV for image analysis, never video.
+      - name: Trim files the program does not use
+        shell: pwsh
+        run: |
+          $removed = 0
+          Get-ChildItem dist/PageMorph -Recurse -File |
+            Where-Object { $_.Name -like "opencv_videoio_ffmpeg*.dll" -or $_.Extension -in ".pdb", ".pyi", ".h", ".lib" } |
+            ForEach-Object { $removed += $_.Length; Remove-Item $_.FullName -Force }
+          Write-Host ("Removed {0:N1} MB" -f ($removed / 1MB))
 
-      - name: Upload EXE as workflow artifact
+      - name: Size report (what is taking the space)
+        shell: pwsh
+        run: |
+          $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host ("Folder total now: {0:N1} MB" -f ($t / 1MB))
+          Get-ChildItem dist/PageMorph -Recurse -File | Sort-Object Length -Descending |
+            Select-Object -First 20 @{n='MB';e={[math]::Round($_.Length/1MB,1)}},
+                                    @{n='File';e={$_.FullName.Substring($_.FullName.IndexOf('PageMorph'))}} |
+            Format-Table -AutoSize
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/PageMorph -DestinationPath PageMorph-portable.zip -CompressionLevel Optimal
+          Get-Item PageMorph-portable.zip | Format-Table Name, Length
+
+      # One setup exe with the strongest compression (LZMA2, solid): the smallest download.
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          @"
+          [Setup]
+          AppName=PageMorph
+          AppVersion=1.0
+          DefaultDirName={autopf}\PageMorph
+          DefaultGroupName=PageMorph
+          OutputDir=installer-out
+          OutputBaseFilename=PageMorph-Setup
+          Compression=lzma2/ultra64
+          SolidCompression=yes
+          PrivilegesRequired=lowest
+          ArchitecturesInstallIn64BitMode=x64compatible
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop icon"
+          [Files]
+          Source: "dist\PageMorph\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+          [Icons]
+          Name: "{group}\PageMorph"; Filename: "{app}\PageMorph.exe"
+          Name: "{autodesktop}\PageMorph"; Filename: "{app}\PageMorph.exe"; Tasks: desktopicon
+          [Run]
+          Filename: "{app}\PageMorph.exe"; Description: "Start PageMorph"; Flags: nowait postinstall skipifsilent
+          "@ | Set-Content -Path installer.iss -Encoding UTF8
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          Get-ChildItem installer-out | Format-Table Name, Length
+
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP_NAME }}-windows
-          path: dist/${{ env.APP_NAME }}.exe
-          retention-days: 14
+          name: PageMorph-Python
+          path: |
+            installer-out/PageMorph-Setup.exe
+            PageMorph-portable.zip
+          if-no-files-found: error
+          retention-days: 90
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download the build
-        uses: actions/download-artifact@v4
-        with:
-          pattern: "*-windows"
-          path: release-files
-          merge-multiple: true
-
-      - name: Attach EXE to GitHub Release
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-files/*.exe
+          files: |
+            installer-out/PageMorph-Setup.exe
+            PageMorph-portable.zip
