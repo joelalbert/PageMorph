@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -306,11 +307,44 @@ public static class Ocr
 // ---------------------------------------------------------------------------------------------
 public static class Pdf2DocxHelper
 {
-    public static string? Find()
+    /// <summary>
+    /// The helper (a PyInstaller "onedir" folder) is zipped inside PageMorph.exe. The first time it is needed it
+    /// is unpacked to %LOCALAPPDATA%\PageMorph\helper\<build id>; after that it starts instantly.
+    /// For development, a pdf2docx-helper.exe sitting next to PageMorph.exe is used if nothing is embedded.
+    /// </summary>
+    public static string? Find(Action<string>? log = null)
     {
-        string dir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
-        string p = Path.Combine(dir, "pdf2docx-helper.exe");
-        return File.Exists(p) ? p : null;
+        var asm = typeof(Pdf2DocxHelper).Assembly;
+        using var res = asm.GetManifestResourceStream("helper.zip");
+        if (res == null)
+        {
+            string dir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+            string p = Path.Combine(dir, "pdf2docx-helper.exe");
+            return File.Exists(p) ? p : null;
+        }
+
+        string key = asm.ManifestModule.ModuleVersionId.ToString("N");   // changes with every build
+        string parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PageMorph", "helper");
+        string root = Path.Combine(parent, key);
+        string exe = Path.Combine(root, "pdf2docx-helper.exe");
+        if (File.Exists(exe) && File.Exists(Path.Combine(root, ".ok"))) return exe;
+
+        log?.Invoke("  unpacking the PDF converter (first use only, may take a minute)");
+        Directory.CreateDirectory(parent);
+        string tmp = root + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            ZipFile.ExtractToDirectory(res, tmp);
+            File.WriteAllText(Path.Combine(tmp, ".ok"), "");
+            try { Directory.Move(tmp, root); }
+            catch (IOException) { if (!File.Exists(exe)) throw; }   // another run unpacked it first
+        }
+        finally { try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { } }
+
+        foreach (var old in Directory.GetDirectories(parent))      // remove helpers of older builds
+            if (!string.Equals(Path.GetFileName(old), key, StringComparison.OrdinalIgnoreCase))
+                try { Directory.Delete(old, true); } catch { }
+        return File.Exists(exe) ? exe : null;
     }
 
     public static void Run(string exe, string src, string dst, CancellationToken ct, Action<double> progress)
