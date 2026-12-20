@@ -12,6 +12,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- WPF projects drop System.IO from the automatic imports; put it back (Path, File, Directory, MemoryStream) -->
+    <Using Include="System.IO" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- All MIT / Apache / BSD licensed (no AGPL, unlike PyMuPDF) -->
     <PackageReference Include="WPF-UI" Version="3.0.5" />                <!-- Fluent look: Mica, dark mode, rounded controls -->
     <PackageReference Include="PDFsharp-GDI" Version="6.1.1" />          <!-- merge, split, rotate, images -> PDF -->
