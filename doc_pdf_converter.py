@@ -280,9 +280,9 @@ def parse_pages(spec: str, n: int, ordered: bool = False) -> list[int]:
 TESSERACT_DOWNLOAD_URL = "https://github.com/UB-Mannheim/tesseract/wiki"
 LANG_PACKS_URL = "https://github.com/tesseract-ocr/tessdata_fast"
 TESSERACT_MISSING_MSG = (
-    "Tesseract OCR was not found on this computer (checked the PATH and the default install folders).\n\n"
+    "Tesseract OCR was not found on this computer.\n\n"
     "OCR features (scanned PDFs, images, Force OCR) need it. Download and install Tesseract and tick the "
-    "language packs you need (e.g. Hindi, Malayalam) during setup. Afterwards just run your conversion "
+    "language packs you need (e.g. Enlglish, Malayalam) during setup. Afterwards run your conversion "
     "again (restart this app if it still isn't detected).\n\n"
     f"Download: {TESSERACT_DOWNLOAD_URL}"
 )
