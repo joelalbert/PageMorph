@@ -38,8 +38,9 @@ jobs:
 
       - name: Quick test of the helper
         shell: pwsh
-        run: ./helper-dist/pdf2docx-helper.exe 2>&1 | Write-Host   # prints the usage line if it starts correctly
-        continue-on-error: true
+        run: |
+          ./helper-dist/pdf2docx-helper.exe 2>&1 | Write-Host   # prints the usage line if it starts correctly
+          exit 0   # the helper exits with an error code when given no arguments; that is expected
 
       # ------------------------------------------------------------------ PageMorph (C#)
       - name: Set up .NET 8
