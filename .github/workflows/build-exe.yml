@@ -20,10 +20,10 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.15"
 
@@ -120,11 +120,6 @@ jobs:
           pyinstaller @args build_src/pagemorph_app.py
           if (-not (Test-Path dist/PageMorph/PageMorph.exe)) { throw "PageMorph.exe was not built" }
 
-      - name: Size report before trimming
-        shell: pwsh
-        run: |
-          $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
-          Write-Host ("Folder total before trimming: {0:N1} MB" -f ($t / 1MB))
 
       # OpenCV ships a ~25 MB video (FFmpeg) library. pdf2docx only uses OpenCV for image analysis, never video.
       - name: Trim files the program does not use
@@ -136,7 +131,7 @@ jobs:
             ForEach-Object { $removed += $_.Length; Remove-Item $_.FullName -Force }
           Write-Host ("Removed {0:N1} MB" -f ($removed / 1MB))
 
-      - name: Size report (what is taking the space)
+      - name: Size Report
         shell: pwsh
         run: |
           $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
@@ -191,12 +186,12 @@ jobs:
           Get-ChildItem release | Format-Table Name, Length
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PageMorph-Python
           path: release/*
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 10
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
