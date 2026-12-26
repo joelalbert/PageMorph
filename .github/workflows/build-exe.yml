@@ -25,7 +25,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.15"
+          python-version: "3.12"
 
       - name: Install packages
         run: |
@@ -182,13 +182,19 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
           Get-ChildItem installer-out | Format-Table Name, Length
 
+      - name: Gather the downloads into one folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item installer-out/PageMorph-Setup.exe release/
+          Copy-Item PageMorph-portable.zip release/
+          Get-ChildItem release | Format-Table Name, Length
+
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: PageMorph-Python
-          path: |
-            installer-out/PageMorph-Setup.exe
-            PageMorph-portable.zip
+          path: release/*
           if-no-files-found: error
           retention-days: 90
 
@@ -197,5 +203,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            installer-out/PageMorph-Setup.exe
-            PageMorph-portable.zip
+            release/PageMorph-Setup.exe
+            release/PageMorph-portable.zip
