@@ -212,6 +212,7 @@ class Edge:
 
 EDGES: list[Edge] = []
 LOSSY_PENALTY = 0.7
+OFFICE_COST = 1.5      # Microsoft Office: the preferred engine for everything Office
 
 
 def add(*args, **kw):
@@ -243,7 +244,10 @@ for _a, _frm in PANDOC_IN.items():
                 lossy=_b in ("txt", "md", "rst", "tex") or _a == "txt")
 
 
-# --- LibreOffice ---------------------------------------------------------------------------------
+# --- LibreOffice (only the fallback: Microsoft Office is used whenever it is installed) --------------
+LO_COST = 3.2          # dearer than Pandoc (2.5) and far dearer than Microsoft Office (1.5)
+
+
 def _soffice(to_ext):
     def fn(rc, src, dst, final):
         profile = (C.components_dir() / "lo_profile").as_uri()
@@ -267,20 +271,79 @@ _LO_FAMILIES = [
 ]
 for _ins, _outs in _LO_FAMILIES:
     for _a in _ins:
-        add(_a, "pdf", "LibreOffice", _soffice("pdf"), ("libreoffice",), 2.2)
+        add(_a, "pdf", "LibreOffice", _soffice("pdf"), ("libreoffice",), LO_COST)
         for _b in _outs:
             if _a != _b:
-                add(_a, _b, "LibreOffice", _soffice(_b), ("libreoffice",), 2.2, lossy=_b == "txt")
+                add(_a, _b, "LibreOffice", _soffice(_b), ("libreoffice",), LO_COST, lossy=_b == "txt")
 
 
-# --- Microsoft Office through your existing COM code -----------------------------------------------
+# --- Microsoft Office (the default for everything Office) ---------------------------------------------
 def _office_com(rc, src, dst, final):
     rc.legacy_run("office_to_pdf", src, dst)
 
 
 for _a, _need in [("doc", "msword"), ("docx", "msword"), ("rtf", "msword"), ("odt", "msword"),
                   ("xls", "msexcel"), ("xlsx", "msexcel"), ("ppt", "mspowerpoint"), ("pptx", "mspowerpoint")]:
-    add(_a, "pdf", "Microsoft Office", _office_com, (_need,), 1.5)
+    add(_a, "pdf", "Microsoft Office", _office_com, (_need,), OFFICE_COST)
+
+# Word, Excel and PowerPoint "Save As" codes
+_WORD_CODE = {"docx": 12, "doc": 0, "odt": 23, "rtf": 6, "txt": 2}
+_EXCEL_CODE = {"xlsx": 51, "xls": 56, "ods": 60}
+_PPT_CODE = {"pptx": 24, "ppt": 1, "odp": 35}
+
+
+def _com_save(kind, to, code):
+    """Open the file in Word / Excel / PowerPoint (hidden) and save it in another format (or as PDF)."""
+    def fn(rc, src, dst, final):
+        L = legacy()
+        app = rc.lctx().office._app(kind)          # one hidden instance, reused for the whole batch
+        path, out = str(src.resolve()), str(dst.resolve())
+        no_pw = L.OfficeApps._NO_PASSWORD
+        try:
+            if kind == "word":
+                doc = app.Documents.Open(path, ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False,
+                                         PasswordDocument=no_pw, NoEncodingDialog=True)
+                try:
+                    if to == "pdf":
+                        doc.ExportAsFixedFormat(OutputFileName=out, ExportFormat=17)
+                    else:
+                        doc.SaveAs2(out, FileFormat=code)
+                finally:
+                    doc.Close(False)
+            elif kind == "excel":
+                wb = app.Workbooks.Open(path, UpdateLinks=0, ReadOnly=True, Password=no_pw)
+                try:
+                    if to == "pdf":
+                        wb.ExportAsFixedFormat(0, out)
+                    else:
+                        wb.SaveAs(out, FileFormat=code)
+                finally:
+                    wb.Close(False)
+            else:
+                pres = app.Presentations.Open(path, ReadOnly=True, Untitled=False, WithWindow=False)
+                try:
+                    pres.SaveAs(out, 32 if to == "pdf" else code)
+                finally:
+                    pres.Close()
+        except Exception as e:  # noqa: BLE001
+            if "password" in str(e).lower():
+                raise RuntimeError("this Office file is password-protected; remove the password first") from e
+            raise
+    return fn
+
+
+# formats the old PDF code could not tell apart, and all conversions between Office formats
+for _kind, _need, _ins, _codes in [
+    ("word", "msword", ["doc", "docx", "odt", "rtf", "txt", "html"], _WORD_CODE),
+    ("excel", "msexcel", ["xls", "xlsx", "ods"], _EXCEL_CODE),
+    ("powerpoint", "mspowerpoint", ["ppt", "pptx", "odp"], _PPT_CODE),
+]:
+    for _a in _ins:
+        if _a in ("txt", "html", "ods", "odp"):
+            add(_a, "pdf", "Microsoft Office", _com_save(_kind, "pdf", None), (_need,), OFFICE_COST)
+        for _b, _code in _codes.items():
+            if _a != _b:
+                add(_a, _b, "Microsoft Office", _com_save(_kind, _b, _code), (_need,), OFFICE_COST, lossy=_b == "txt")
 
 
 # --- PDF (your existing converters: pdf2docx, OCR, page rendering) ----------------------------------
