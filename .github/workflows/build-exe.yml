@@ -30,16 +30,16 @@ jobs:
       - name: Install packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2 pdf2docx pyinstaller
+          python -m pip install customtkinter pymupdf python-docx pillow pillow-heif py7zr pywin32 tkinterdnd2 pdf2docx pyinstaller
 
-      - name: Find the main script
+      - name: Find the PDF tools script (your original PageMorph file)
         id: main
         shell: pwsh
         run: |
           $hit = Get-ChildItem -Recurse -Filter *.py |
-                 Select-String -Pattern 'APP_TITLE = "PageMorph"' -List | Select-Object -First 1
-          if (-not $hit) { throw 'Could not find the main script (the file containing APP_TITLE = "PageMorph").' }
-          Write-Host "Main script: $($hit.Path)"
+                 Select-String -Pattern 'def pdf_to_searchable' -List | Select-Object -First 1
+          if (-not $hit) { throw 'Could not find your original script (the file containing "def pdf_to_searchable").' }
+          Write-Host "PDF tools script: $($hit.Path)"
           "path=$($hit.Path)" >> $env:GITHUB_OUTPUT
 
       # Makes pdf2docx load only when a PDF -> Word conversion needs it (faster start-up).
@@ -76,6 +76,19 @@ jobs:
           else:
               print("::warning::Speed patch skipped: the script differs from the expected version. The build continues without it.")
 
+      # Everything the app needs goes into one folder so PyInstaller sees it as one program.
+      - name: Assemble the build folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build_src | Out-Null
+          Copy-Item "${{ steps.main.outputs.path }}" build_src/doc_pdf_converter.py -Force
+          foreach ($name in "pagemorph_app.py", "components.py", "converters.py") {
+            $f = Get-ChildItem -Recurse -Filter $name | Where-Object { $_.FullName -notmatch 'build_src' } | Select-Object -First 1
+            if (-not $f) { throw "$name not found in the repository. Did you commit it?" }
+            Copy-Item $f.FullName build_src/$name -Force
+          }
+          Get-ChildItem build_src | Format-Table Name, Length
+
       - name: Install UPX (optional)
         if: ${{ inputs.use_upx == true }}
         run: choco install upx -y --no-progress
@@ -89,6 +102,10 @@ jobs:
             "--collect-all", "customtkinter",
             "--collect-all", "tkinterdnd2",
             "--collect-all", "pdf2docx",
+            "--collect-all", "py7zr",
+            "--collect-all", "pillow_heif",
+            "--paths", "build_src",
+            "--hidden-import", "doc_pdf_converter",
             # modules the program never uses; leaving them out only shrinks the build
             "--exclude-module", "matplotlib", "--exclude-module", "scipy", "--exclude-module", "pandas",
             "--exclude-module", "IPython", "--exclude-module", "pytest", "--exclude-module", "setuptools",
@@ -98,9 +115,9 @@ jobs:
             $upx = Split-Path (Get-Command upx).Source
             $args += @("--upx-dir", $upx,
                        "--upx-exclude", "vcruntime140.dll", "--upx-exclude", "vcruntime140_1.dll",
-                       "--upx-exclude", "ucrtbase.dll", "--upx-exclude", "python315.dll")
+                       "--upx-exclude", "ucrtbase.dll", "--upx-exclude", "python312.dll")
           } else { $args += "--noupx" }
-          pyinstaller @args "${{ steps.main.outputs.path }}"
+          pyinstaller @args build_src/pagemorph_app.py
           if (-not (Test-Path dist/PageMorph/PageMorph.exe)) { throw "PageMorph.exe was not built" }
 
       - name: Size report before trimming
