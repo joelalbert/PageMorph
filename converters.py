@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import threading
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -77,17 +77,17 @@ def has_module(name: str) -> bool:
 
 
 # ----------------------------------------------------------------------------- run context
-_legacy_mod = None
+_engine_mod = None
 
 
-def legacy():
-    """Your existing PDF/Office/OCR code (doc_pdf_converter.py), reused as it is."""
-    global _legacy_mod
-    if _legacy_mod is None:
-        import doc_pdf_converter as m  # noqa: PLC0415 (static import so PyInstaller bundles it)
+def engine():
+    """The PDF / Office / OCR engine (pdftools.py). Imported on first use so the window opens quickly."""
+    global _engine_mod
+    if _engine_mod is None:
+        import pdftools as m  # noqa: PLC0415 (a plain import, so PyInstaller bundles it)
 
-        _legacy_mod = m
-    return _legacy_mod
+        _engine_mod = m
+    return _engine_mod
 
 
 class MissingComponents(Exception):
@@ -99,10 +99,12 @@ class MissingComponents(Exception):
 class RunCtx:
     """Settings and helpers shared by every converter during one batch."""
 
-    def __init__(self, log, progress, cancel: threading.Event, out_dir, overwrite, lang, ask_password, files):
+    def __init__(self, log, progress, cancel: threading.Event, out_dir, overwrite, lang, ask_password, files,
+                 ocr_mode="Auto", keep_breaks=False, threads="Auto"):
         self.log, self._progress, self.cancel = log, progress, cancel
         self.out_dir = Path(out_dir) if out_dir else None
         self.overwrite, self.lang, self.ask_password = overwrite, lang or "eng", ask_password
+        self.ocr_mode, self.keep_breaks, self.threads = ocr_mode, keep_breaks, threads
         self.inputs = {str(Path(f).resolve()).lower() for f in files}
         self.claimed: set[str] = set()
         self.f_idx, self.f_total, self.span = 0, 1, (0.0, 1.0)
@@ -160,20 +162,20 @@ class RunCtx:
         self.claimed.add(str(p.resolve()).lower())
         return p
 
-    # --- the legacy engine (Word COM, pdf2docx, Tesseract OCR, PDF rendering)
+    # --- the PDF engine (Word COM, pdf2docx, Tesseract OCR, PDF rendering)
     def lctx(self):
         if self._lctx is None:
-            L = legacy()
-            settings = dict(files=[], out_dir=None, overwrite=True, threads="Auto", ocr_mode="Auto", lang=self.lang,
-                            keep_breaks=False, img_page="A4 (fit)", img_combine=False, img_searchable=False,
+            L = engine()
+            settings = dict(files=[], out_dir=None, overwrite=True, threads=self.threads, ocr_mode=self.ocr_mode,
+                            lang=self.lang, keep_breaks=self.keep_breaks, img_page="A4 (fit)", img_combine=False, img_searchable=False,
                             img_format="PNG", img_dpi="200", task="auto", auto_pdf="Word (.docx)")
             self._lctx = L.Ctx(settings, self.log, lambda f: self.progress(f), self.cancel, self.ask_password)
         return self._lctx
 
-    def legacy_run(self, func_name: str, src: Path, dst: Path, **overrides):
+    def engine_run(self, func_name: str, src: Path, dst: Path, **overrides):
         """Run one of the old converter functions into a temp folder and move its result to dst."""
         ctx = self.lctx()
-        L = legacy()
+        L = engine()
         tmp = Path(tempfile.mkdtemp(prefix="pm_"))
         old = dict(ctx.s)
         try:
@@ -208,6 +210,7 @@ class Edge:
     lossy: bool = False
     terminal: bool = False      # produces a folder of files; nothing can follow it
     folder_suffix: str = ""
+    final_only: bool = False    # a single file, but a route may not continue from it (keeps routes sensible)
 
 
 EDGES: list[Edge] = []
@@ -216,7 +219,10 @@ OFFICE_COST = 1.5      # Microsoft Office: the preferred engine for everything O
 
 
 def add(*args, **kw):
-    EDGES.append(Edge(*args, **kw))
+    e = Edge(*args, **kw)
+    if e.dst == "txt" and not e.final_only:      # plain text throws formatting away, so it is only ever an end point
+        e = replace(e, final_only=True)
+    EDGES.append(e)
 
 
 # --- Pandoc --------------------------------------------------------------------------------------
@@ -279,7 +285,7 @@ for _ins, _outs in _LO_FAMILIES:
 
 # --- Microsoft Office (the default for everything Office) ---------------------------------------------
 def _office_com(rc, src, dst, final):
-    rc.legacy_run("office_to_pdf", src, dst)
+    rc.engine_run("office_to_pdf", src, dst)
 
 
 for _a, _need in [("doc", "msword"), ("docx", "msword"), ("rtf", "msword"), ("odt", "msword"),
@@ -295,7 +301,7 @@ _PPT_CODE = {"pptx": 24, "ppt": 1, "odp": 35}
 def _com_save(kind, to, code):
     """Open the file in Word / Excel / PowerPoint (hidden) and save it in another format (or as PDF)."""
     def fn(rc, src, dst, final):
-        L = legacy()
+        L = engine()
         app = rc.lctx().office._app(kind)          # one hidden instance, reused for the whole batch
         path, out = str(src.resolve()), str(dst.resolve())
         no_pw = L.OfficeApps._NO_PASSWORD
@@ -348,7 +354,7 @@ for _kind, _need, _ins, _codes in [
 
 # --- PDF (your existing converters: pdf2docx, OCR, page rendering) ----------------------------------
 def _pdf_to_docx(rc, src, dst, final):
-    rc.legacy_run("pdf_to_word", src, dst)
+    rc.engine_run("pdf_to_word", src, dst)
 
 
 add("pdf", "docx", "pdf2docx / OCR", _pdf_to_docx, (), 3.0, lossy=True)
@@ -356,7 +362,7 @@ add("pdf", "docx", "pdf2docx / OCR", _pdf_to_docx, (), 3.0, lossy=True)
 
 def _pdf_images(fmt):
     def fn(rc, src, dst, final):
-        rc.legacy_run("pdf_to_images", src, dst, img_format=fmt.upper() if fmt == "png" else "JPG", img_dpi="200")
+        rc.engine_run("pdf_to_images", src, dst, img_format=fmt.upper() if fmt == "png" else "JPG", img_dpi="200")
     return fn
 
 
@@ -365,7 +371,7 @@ add("pdf", "jpg", "PDF renderer", _pdf_images("jpg"), (), 2.0, terminal=True, fo
 
 
 def _pdf_to_txt(rc, src, dst, final):
-    L = legacy()
+    L = engine()
     ctx = rc.lctx()
     doc = L.open_pdf(ctx, src)
     try:
@@ -376,7 +382,7 @@ def _pdf_to_txt(rc, src, dst, final):
         rc.log("  no text layer: using OCR")
         tmp = Path(tempfile.mkdtemp(prefix="pm_")) / "scan.docx"
         try:
-            rc.legacy_run("pdf_to_word", src, tmp, ocr_mode="Force OCR")
+            rc.engine_run("pdf_to_word", src, tmp, ocr_mode="Force OCR")
             from docx import Document
 
             text = "\n".join(p.text for p in Document(str(tmp)).paragraphs)
@@ -436,7 +442,7 @@ for _a in IMG:
 
 
 def _img_to_pdf(rc, src, dst, final):
-    rc.legacy_run("images_to_pdf", src, dst)
+    rc.engine_run("images_to_pdf", src, dst)
 
 
 for _a in IMG:
@@ -514,7 +520,7 @@ for _a in VIDEO:
             add(_a, _b, "FFmpeg", _ffmpeg(_b, "video"), ("ffmpeg",), 3.0, lossy=True)
     for _b in AUDIO:
         add(_a, _b, "FFmpeg", _ffmpeg(_b, "audio"), ("ffmpeg",), 2.0, lossy=_b not in ("wav", "flac"))
-    add(_a, "gif", "FFmpeg", _ffmpeg("gif", "gif"), ("ffmpeg",), 3.5, lossy=True)
+    add(_a, "gif", "FFmpeg", _ffmpeg("gif", "gif"), ("ffmpeg",), 3.5, lossy=True, final_only=True)
 for _a in AUDIO:
     for _b in AUDIO:
         if _a != _b:
@@ -617,7 +623,7 @@ def _search(src: str, avail):
             nd = d + e.cost + (LOSSY_PENALTY if e.lossy else 0)
             if nd < best.get(e.dst, 1e18):
                 best[e.dst], prev[e.dst] = nd, e
-                if not e.terminal:       # a folder of pictures can't be converted any further
+                if not (e.terminal or e.final_only):   # folders of pictures, and video -> GIF, end a route
                     heapq.heappush(heap, (nd, e.dst))
     return best, prev
 

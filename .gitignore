@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+release/
+installer-out/
+*.spec
+*.bak
+.venv/
+venv/
+.idea/
+.vscode/
+PageMorph-portable.zip

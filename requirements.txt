@@ -1,0 +1,10 @@
+# What PageMorph needs to run (pip install -r requirements.txt)
+customtkinter
+pymupdf
+python-docx
+pillow
+pillow-heif
+py7zr
+pdf2docx
+tkinterdnd2
+pywin32; sys_platform == "win32"

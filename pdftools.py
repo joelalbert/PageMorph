@@ -1,38 +1,20 @@
 """
-PageMorph - documents, scans and PDFs, converted and reshaped (with OCR)
-------------------------------------------------------------------------
-One window, many tasks (drag and drop files or folders onto it):
+pdftools.py - PageMorph's PDF / Office / OCR engine (no windows in here).
 
-  Convert   Auto (mixed files) | Office -> PDF (Word, Excel, PowerPoint, RTF) | PDF -> Word |
-            Scanned PDF -> Searchable PDF | Images -> PDF | PDF -> Images
-  PDF tools Merge | Split | Rotate | Delete pages | Reorder pages | Compress | Remove password
+Convert  Office -> PDF (Word, Excel, PowerPoint) | PDF -> Word | Scanned PDF -> Searchable PDF |
+         Images -> PDF | PDF -> Images
+PDF tools  Merge | Split | Rotate | Delete pages | Reorder pages | Compress | Remove password
 
-Highlights: parallel OCR, password prompts for protected PDFs, cancel button, remembered
-settings, retry of failed files, overwrite or auto-rename, open the output folder when done,
-and a saveable log.
+Highlights: parallel OCR, password prompts for protected PDFs, cancel, overwrite or auto-rename,
+and a staged write so a failed conversion never leaves a half-written file.
 
-Python packages:
-    pip install customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2
-    pip install pdf2docx      # keeps tables/columns when converting digital PDFs to Word
-    (tkinterdnd2 is optional: without it the app works, just without drag and drop)
-    (pdf2docx is optional: without it, digital PDFs are converted with a simpler built-in
-     converter that keeps text, bold/italic and images but not tables or column layout)
-
-External programs:
-    * Tesseract OCR   (needed for OCR; NOT bundled with the app. The app looks for it on the
-                       PATH first, then in the default install folders, and shows a warning
-                       if it is missing. Install extra language packs for Hindi/Malayalam etc.)
-        Windows: https://github.com/UB-Mannheim/tesseract/wiki
-        macOS:   brew install tesseract tesseract-lang
-        Linux:   sudo apt install tesseract-ocr tesseract-ocr-hin tesseract-ocr-mal
-    * Microsoft Office (Windows only; Word, Excel and PowerPoint are used for Office -> PDF)
+Python packages:  pymupdf python-docx pillow pywin32   (+ pdf2docx for layout-preserving PDF -> Word)
+External programs:  Tesseract OCR (for OCR), Microsoft Office (Windows only; for Office -> PDF)
 """
 
 import io
 import logging
-import json
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -41,13 +23,9 @@ import tempfile
 import threading
 import time
 import traceback
-import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-
-import customtkinter as ctk
 
 # A --windowed PyInstaller build has no console, so stdout/stderr are None and any
 # library that prints or logs would crash with "'NoneType' object has no attribute 'write'".
@@ -60,19 +38,12 @@ try:
 except ImportError:
     import fitz
 
-try:  # optional: layout-preserving PDF -> Word (makes the exe much larger)
-    from pdf2docx import Converter as Pdf2DocxConverter
+try:  # pdf2docx is only checked here; it is imported when a conversion first needs it (faster start-up)
+    import importlib.util as _ilu
 
-    HAS_PDF2DOCX = True
-except ImportError:
+    HAS_PDF2DOCX = _ilu.find_spec("pdf2docx") is not None
+except Exception:
     HAS_PDF2DOCX = False
-
-try:  # optional: drag and drop support
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-
-    HAS_DND = True
-except ImportError:
-    HAS_DND = False
 
 # ----------------------------------------------------------------------------
 # Constants
@@ -90,31 +61,6 @@ OCR_TIMEOUT = 300  # seconds per page
 SCAN_TEXT_MAX = 150  # a page with less text than this plus a big picture counts as a scan
 OFFICE_TIMEOUT = 600  # seconds before a hung Word/Excel/PowerPoint is stopped
 
-APP_TITLE = "PageMorph"  # window title: change this to rename the app
-APP_ID = "DocPDFConverter"  # settings folder name (keep it so saved settings survive a rename)
-
-# (label shown in the Task menu, internal key, accepted file types, file-dialog label)
-TASKS = [
-    ("Auto (mixed files)", "auto", ALL_EXT, "Supported files"),
-    ("Office → PDF  (Word, Excel, PowerPoint)", "office", OFFICE_EXT, "Office documents"),
-    ("PDF → Word", "pdf2word", PDF_EXT, "PDF files"),
-    ("Scanned PDF → Searchable PDF", "searchable", PDF_EXT, "PDF files"),
-    ("Images → PDF", "img2pdf", IMAGE_EXT, "Images"),
-    ("PDF → Images", "pdf2img", PDF_EXT, "PDF files"),
-    ("Merge PDFs", "merge", PDF_EXT, "PDF files"),
-    ("Split PDF", "split", PDF_EXT, "PDF files"),
-    ("Rotate pages", "rotate", PDF_EXT, "PDF files"),
-    ("Delete pages", "delete", PDF_EXT, "PDF files"),
-    ("Reorder pages", "reorder", PDF_EXT, "PDF files"),
-    ("Compress PDF", "compress", PDF_EXT, "PDF files"),
-    ("Remove PDF password", "unlock", PDF_EXT, "PDF files"),
-]
-TASK_LABELS = [t[0] for t in TASKS]
-TASK_BY_LABEL = {t[0]: t for t in TASKS}
-TASK_BY_KEY = {t[1]: t for t in TASKS}
-
-OCR_TASKS = {"auto", "pdf2word", "searchable", "img2pdf"}
-
 
 class Cancelled(BaseException):
     """Raised to stop a batch. A BaseException so library code can't swallow it."""
@@ -122,31 +68,6 @@ class Cancelled(BaseException):
 
 class PasswordSkipped(Exception):
     pass
-
-
-# ----------------------------------------------------------------------------
-# Settings (remembered between runs)
-# ----------------------------------------------------------------------------
-def settings_path() -> Path:
-    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
-    return Path(base) / APP_ID / "settings.json"
-
-
-def load_settings() -> dict:
-    try:
-        data = json.loads(settings_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_settings(data: dict):
-    try:
-        p = settings_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass  # never let a settings problem break the app
 
 
 # ----------------------------------------------------------------------------
@@ -277,13 +198,15 @@ def parse_pages(spec: str, n: int, ordered: bool = False) -> list[int]:
     return flat if ordered else sorted(set(flat))
 
 
+# ----------------------------------------------------------------------------
+# Tesseract
+# ----------------------------------------------------------------------------
 TESSERACT_DOWNLOAD_URL = "https://github.com/UB-Mannheim/tesseract/wiki"
 LANG_PACKS_URL = "https://github.com/tesseract-ocr/tessdata_fast"
 TESSERACT_MISSING_MSG = (
-    "Tesseract OCR was not found on this computer.\n\n"
-    "OCR features (scanned PDFs, images, Force OCR) need it. Download and install Tesseract and tick the "
-    "language packs you need (e.g. Enlglish, Malayalam) during setup. Afterwards run your conversion "
-    "again (restart this app if it still isn't detected).\n\n"
+    "Tesseract OCR was not found on this computer (checked the PATH and the default install folders).\n\n"
+    "OCR features (scanned PDFs, images, Force OCR) need it. Install it from the Components window "
+    "(tick the language packs you need, e.g. Hindi or Malayalam, during setup) and run your conversion again.\n\n"
     f"Download: {TESSERACT_DOWNLOAD_URL}"
 )
 
@@ -745,9 +668,6 @@ def classify_pages(doc) -> list[str]:
     return kinds
 
 
-# ----------------------------------------------------------------------------
-# OCR (parallel)
-# ----------------------------------------------------------------------------
 def ocr_pages(ctx: Ctx, doc, jobs, lang: str, on_result, on_done=None):
     """
     OCR pages in parallel. `jobs` is [(page_index, kind)] where kind is
@@ -863,7 +783,10 @@ def searchable_doc(ctx: Ctx, doc, force: bool, lang: str, on_done=None, inplace:
     ocr_pages(ctx, doc, jobs, lang, apply, on_done)
     if not inplace:
         copy_doc_info(doc, out)  # last, so bookmarks point at the final pages (re-rendered pages are new)
-    return out, len(need)# ----------------------------------------------------------------------------
+    return out, len(need)
+
+
+# ----------------------------------------------------------------------------
 # Convert tasks
 # ----------------------------------------------------------------------------
 def office_to_pdf(ctx: Ctx, src: Path):
@@ -1013,6 +936,8 @@ def pdf_to_word(ctx: Ctx, src: Path):
             ctx.log("  converting with layout preserved (pdf2docx)")
             if scans and ocr_mode == "Auto":
                 ctx.log(f"  note: {len(scans)} image-only page(s) stay pictures; use Force OCR to read them as text")
+            from pdf2docx import Converter as Pdf2DocxConverter  # slow import: done only now
+
             with tempfile.TemporaryDirectory() as td:
                 source = src
                 if is_protected(doc):  # pdf2docx needs a file it can open without a password
@@ -1503,802 +1428,3 @@ def run_batch(settings: dict, log, progress, cancel, ask_password) -> dict:
     remaining = [f for f in settings["files"] if f not in handled]
     return dict(ok=ok, failed=failed, ok_files=ok_files, failed_files=failed_files,
                 remaining=remaining if cancelled else [], outputs=outputs, cancelled=cancelled)
-
-
-# ----------------------------------------------------------------------------
-# GUI
-# ----------------------------------------------------------------------------
-class PasswordDialog(ctk.CTkToplevel):
-    """Modal password prompt (the text is masked)."""
-
-    def __init__(self, parent, name: str, attempt: int):
-        super().__init__(parent)
-        self.result = None
-        self.title("Password required")
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grid_columnconfigure(0, weight=1)
-
-        msg = f"“{name}” is password-protected."
-        ctk.CTkLabel(self, text=msg, wraplength=340, justify="left").grid(row=0, column=0, padx=20, pady=(18, 4), sticky="w")
-        if attempt > 0:
-            ctk.CTkLabel(self, text="That password was incorrect. Try again.", text_color=("#b42318", "#f97066")).grid(
-                row=1, column=0, padx=20, sticky="w")
-        self.entry = ctk.CTkEntry(self, show="•", width=340)
-        self.entry.grid(row=2, column=0, padx=20, pady=10)
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.grid(row=3, column=0, padx=20, pady=(0, 18), sticky="e")
-        ctk.CTkButton(row, text="Skip file", width=90, fg_color="transparent", border_width=1,
-                      text_color=("gray10", "gray90"), command=self._skip).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(row, text="OK", width=90, command=self._ok).pack(side="left")
-
-        self.bind("<Return>", lambda _e: self._ok())
-        self.bind("<Escape>", lambda _e: self._skip())
-        self.protocol("WM_DELETE_WINDOW", self._skip)
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - 380) // 2
-        y = parent.winfo_rooty() + 120
-        self.geometry(f"380x{self.winfo_reqheight()}+{max(x, 0)}+{max(y, 0)}")
-        self.after(150, self._focus)
-
-    def _focus(self):
-        try:
-            self.grab_set()
-            self.entry.focus_set()
-        except Exception:
-            pass
-
-    def _ok(self):
-        self.result = self.entry.get()
-        self.destroy()
-
-    def _skip(self):
-        self.result = None
-        self.destroy()
-
-
-class TesseractWarning(ctk.CTkToplevel):
-    """Shown at start-up when Tesseract isn't installed; can be silenced for next time."""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.open_download = False
-        self.dont_show = ctk.BooleanVar(value=False)
-        self.title("Tesseract OCR not found")
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(self, text=TESSERACT_MISSING_MSG, wraplength=460, justify="left").grid(
-            row=0, column=0, padx=20, pady=(18, 8), sticky="w")
-        ctk.CTkCheckBox(self, text="Don't show this again", variable=self.dont_show).grid(
-            row=1, column=0, padx=20, pady=(0, 10), sticky="w")
-        row = ctk.CTkFrame(self, fg_color="transparent")
-        row.grid(row=2, column=0, padx=20, pady=(0, 18), sticky="e")
-        ctk.CTkButton(row, text="Close", width=90, fg_color="transparent", border_width=1,
-                      text_color=("gray10", "gray90"), command=self.destroy).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(row, text="Open download page", width=160, command=self._download).pack(side="left")
-        self.bind("<Escape>", lambda _e: self.destroy())
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - 500) // 2
-        y = parent.winfo_rooty() + 120
-        self.geometry(f"500x{self.winfo_reqheight()}+{max(x, 0)}+{max(y, 0)}")
-        self.after(150, self._focus)
-
-    def _focus(self):
-        try:
-            self.grab_set()
-        except Exception:
-            pass
-
-    def _download(self):
-        self.open_download = True
-        self.destroy()
-
-
-_APP_BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if HAS_DND else (ctk.CTk,)
-
-
-class App(*_APP_BASES):
-    def __init__(self):
-        super().__init__()
-        if HAS_DND:
-            self.TkdndVersion = TkinterDnD._require(self)
-        self.title(APP_TITLE)
-        w, h = 860, 720  # opening size
-        x = (self.winfo_screenwidth() - w) // 2
-        y = max((self.winfo_screenheight() - h) // 2 - 20, 0)
-        self.geometry(f"{w}x{h}+{x}+{y}")  # open centred on screen
-        self.minsize(780, 620)
-        ctk.set_appearance_mode("system")
-        ctk.set_default_color_theme("blue")
-
-        self.cfg = load_settings()
-        self.hide_tess_warning = bool(self._cfg("hide_tess_warning", False))
-        self.files: list[Path] = []
-        self.status: dict[Path, str] = {}  # "ok" / "fail" marks shown in the list
-        self.retry_files: list[Path] = []
-        self.msgs: queue.Queue = queue.Queue()
-        self.pw_reply: queue.Queue = queue.Queue()
-        self.cancel_event = threading.Event()
-        self.busy = False
-        self.closing = False
-
-        self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(100, self._poll_queue)
-        self.after(700, self._check_tesseract)
-
-    # ---- helpers ----------------------------------------------------------------
-    def _cfg(self, key, default):
-        v = self.cfg.get(key, default)
-        return v if isinstance(v, type(default)) else default
-
-    def _task_key(self) -> str:
-        return TASK_BY_LABEL[self.task_var.get()][1]
-
-    def _current_ext(self):
-        return TASK_BY_LABEL[self.task_var.get()][2]
-
-    def _menu(self, parent, values, var, width=130, command=None):
-        return ctk.CTkOptionMenu(parent, values=values, variable=var, width=width, command=command)
-
-    def _hint(self, parent, text):
-        return ctk.CTkLabel(parent, text=text, text_color="gray50", anchor="w", justify="left")
-
-    # ---- UI construction --------------------------------------------------------
-    def _build_ui(self):
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
-        self.grid_rowconfigure(5, weight=1)
-
-        # Row 0: title + task
-        top = ctk.CTkFrame(self, fg_color="transparent")
-        top.grid(row=0, column=0, padx=20, pady=(16, 6), sticky="ew")
-        top.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(top, text=APP_TITLE, font=ctk.CTkFont(size=22, weight="bold")).grid(
-            row=0, column=0, sticky="w")
-        ctk.CTkLabel(top, text="Task:").grid(row=0, column=1, padx=(0, 8))
-        saved = self._cfg("task", TASKS[0][0])
-        self.task_var = ctk.StringVar(value=saved if saved in TASK_BY_LABEL else TASKS[0][0])
-        self.task_menu = ctk.CTkOptionMenu(top, values=TASK_LABELS, variable=self.task_var, width=300,
-                                           command=self._on_task_change)
-        self.task_menu.grid(row=0, column=2)
-
-        # Row 1: file buttons
-        btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.grid(row=1, column=0, padx=20, pady=4, sticky="ew")
-        flat = dict(fg_color="transparent", border_width=1, text_color=("gray10", "gray90"))
-        ctk.CTkButton(btns, text="Add files…", width=100, command=self.add_files).pack(side="left")
-        ctk.CTkButton(btns, text="Add folder…", width=100, command=self.add_folder).pack(side="left", padx=6)
-        self.recursive_var = ctk.BooleanVar(value=self._cfg("recursive", False))
-        ctk.CTkCheckBox(btns, text="Subfolders", variable=self.recursive_var, width=90).pack(side="left", padx=(2, 8))
-        ctk.CTkButton(btns, text="Sort A→Z", width=80, command=self.sort_files, **flat).pack(side="left")
-        ctk.CTkButton(btns, text="▲", width=32, command=lambda: self.move_selected(-1), **flat).pack(side="left", padx=(8, 0))
-        ctk.CTkButton(btns, text="▼", width=32, command=lambda: self.move_selected(1), **flat).pack(side="left", padx=4)
-        ctk.CTkButton(btns, text="Remove", width=70, command=self.remove_selected, **flat).pack(side="left", padx=(4, 0))
-        ctk.CTkButton(btns, text="Clear", width=60, command=self.clear_files, **flat).pack(side="left", padx=6)
-        self.count_label = ctk.CTkLabel(btns, text="0 files")
-        self.count_label.pack(side="right")
-
-        # Row 2: file list
-        self._build_file_list()
-
-        # Row 3: options
-        opts = ctk.CTkFrame(self)
-        opts.grid(row=3, column=0, padx=20, pady=6, sticky="ew")
-        opts.grid_columnconfigure(0, weight=1)
-        self._build_ocr_row(opts)
-        self._build_task_groups(opts)
-        self._build_common_row(opts)
-
-        # Row 4: output folder
-        out = ctk.CTkFrame(self, fg_color="transparent")
-        out.grid(row=4, column=0, padx=20, pady=4, sticky="ew")
-        out.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(out, text="Save to:").grid(row=0, column=0, padx=(0, 8))
-        self.out_entry = ctk.CTkEntry(out, placeholder_text="Same folder as each source file")
-        self.out_entry.grid(row=0, column=1, sticky="ew")
-        saved_out = self._cfg("out_dir", "")
-        if saved_out and Path(saved_out).is_dir():
-            self.out_entry.insert(0, saved_out)
-        ctk.CTkButton(out, text="Browse…", width=90, command=self.choose_output).grid(row=0, column=2, padx=(8, 0))
-
-        # Row 5: log
-        self.log_box = ctk.CTkTextbox(self, height=90, state="disabled")
-        self.log_box.grid(row=5, column=0, padx=20, pady=6, sticky="nsew")
-
-        # Row 6: actions + progress
-        bottom = ctk.CTkFrame(self, fg_color="transparent")
-        bottom.grid(row=6, column=0, padx=20, pady=(2, 16), sticky="ew")
-        bottom.grid_columnconfigure(4, weight=1)
-        self.convert_btn = ctk.CTkButton(bottom, text="Convert", width=120, height=36,
-                                         font=ctk.CTkFont(size=15, weight="bold"), command=self.start_conversion)
-        self.convert_btn.grid(row=0, column=0)
-        self.cancel_btn = ctk.CTkButton(bottom, text="Cancel", width=80, height=36, state="disabled",
-                                        fg_color=("#b42318", "#912018"), hover_color=("#912018", "#7a1b13"),
-                                        command=self.cancel_conversion)
-        self.cancel_btn.grid(row=0, column=1, padx=(8, 0))
-        self.retry_btn = ctk.CTkButton(bottom, text="Retry failed", width=100, height=36, state="disabled",
-                                       fg_color="transparent", border_width=1, text_color=("gray10", "gray90"),
-                                       command=self.retry_failed)
-        self.retry_btn.grid(row=0, column=2, padx=8)
-        ctk.CTkButton(bottom, text="Save log…", width=90, height=36, fg_color="transparent", border_width=1,
-                      text_color=("gray10", "gray90"), command=self.save_log).grid(row=0, column=3)
-        self.progress = ctk.CTkProgressBar(bottom)
-        self.progress.set(0)
-        self.progress.grid(row=0, column=4, padx=(16, 0), sticky="ew")
-
-        if HAS_DND:
-            self.drop_target_register(DND_FILES)
-            self.dnd_bind("<<Drop>>", self._on_drop)
-
-        self._on_task_change(self.task_var.get(), keep_files=True)
-
-    def _build_file_list(self):
-        """A Treeview instead of a widget per file: stays fast with thousands of files."""
-        box = ctk.CTkFrame(self)
-        box.grid(row=2, column=0, padx=20, pady=4, sticky="nsew")
-        box.grid_columnconfigure(0, weight=1)
-        box.grid_rowconfigure(0, weight=1)
-        dark = ctk.get_appearance_mode() == "Dark"
-        bg, fg, sel, head = (("#2b2b2b", "#dce4ee", "#1f538d", "#383838") if dark
-                             else ("#ffffff", "#1a1a1a", "#3b8ed0", "#e8e8e8"))
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure("Files.Treeview", background=bg, fieldbackground=bg, foreground=fg,
-                        borderwidth=0, rowheight=24)
-        style.configure("Files.Treeview.Heading", background=head, foreground=fg, relief="flat")
-        style.map("Files.Treeview", background=[("selected", sel)], foreground=[("selected", "#ffffff")])
-        self.tree = ttk.Treeview(box, style="Files.Treeview", columns=("name", "folder"), show="headings",
-                                 selectmode="extended")
-        self.tree.heading("name", text="File", anchor="w")
-        self.tree.heading("folder", text="Folder", anchor="w")
-        self.tree.column("name", width=300, anchor="w")
-        self.tree.column("folder", width=420, anchor="w")
-        self.tree.tag_configure("ok", foreground="#3fb950" if dark else "#1a7f37")
-        self.tree.tag_configure("fail", foreground="#f97066" if dark else "#b42318")
-        sb = ctk.CTkScrollbar(box, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=6)
-        sb.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=6)
-        self.tree.bind("<Delete>", lambda _e: self.remove_selected())
-        hint = ("Drag & drop files or folders here, or use the buttons above" if HAS_DND
-                else "Use the buttons above to add files\n(optional: pip install tkinterdnd2 for drag & drop)")
-        self.empty_lbl = ctk.CTkLabel(box, text=hint, text_color="gray50")
-
-    def _build_ocr_row(self, opts):
-        self.ocr_row = ctk.CTkFrame(opts, fg_color="transparent")
-        self.ocr_row.grid(row=0, column=0, padx=10, pady=(10, 2), sticky="ew")
-        self.ocr_var = ctk.StringVar(value=self._cfg("ocr_mode", "Auto"))
-        self.lang_var = ctk.StringVar(value=self._cfg("lang", "eng"))
-        self.threads_var = ctk.StringVar(value=self._cfg("threads", "Auto"))
-        self.keep_var = ctk.BooleanVar(value=self._cfg("keep_breaks", False))
-
-        self.ocr_lbl = ctk.CTkLabel(self.ocr_row, text="OCR:")
-        self.ocr_menu = self._menu(self.ocr_row, ["Auto", "Force OCR", "Off"], self.ocr_var, 110)
-        self.lang_lbl = ctk.CTkLabel(self.ocr_row, text="Language:")
-        self.lang_box = ctk.CTkComboBox(self.ocr_row, values=["eng", "eng+hin", "eng+mal", "hin", "mal"],
-                                        variable=self.lang_var, width=120)
-        self.thr_lbl = ctk.CTkLabel(self.ocr_row, text="Threads:")
-        self.thr_menu = self._menu(self.ocr_row, ["Auto", "1", "2", "3", "4", "6", "8"], self.threads_var, 75)
-        self.keep_sw = ctk.CTkSwitch(self.ocr_row, text="Keep line breaks", variable=self.keep_var)
-        widgets = [self.ocr_lbl, self.ocr_menu, self.lang_lbl, self.lang_box, self.thr_lbl, self.thr_menu, self.keep_sw]
-        for col, w in enumerate(widgets):
-            w.grid(row=0, column=col, padx=(12, 0) if w is self.keep_sw else (0, 6))
-
-    def _build_task_groups(self, opts):
-        self.task_holder = ctk.CTkFrame(opts, fg_color="transparent")
-        self.task_holder.grid(row=1, column=0, padx=10, pady=2, sticky="ew")
-        self.task_holder.grid_columnconfigure(0, weight=1)
-        self.groups: dict[str, ctk.CTkFrame] = {}
-
-        def group(name):
-            f = ctk.CTkFrame(self.task_holder, fg_color="transparent")
-            f.grid(row=0, column=0, sticky="ew")
-            self.groups[name] = f
-            return f
-
-        # auto
-        g = group("auto")
-        self.auto_pdf_var = ctk.StringVar(value=self._cfg("auto_pdf", "Word (.docx)"))
-        ctk.CTkLabel(g, text="PDFs become:").pack(side="left")
-        self._menu(g, ["Word (.docx)", "Searchable PDF"], self.auto_pdf_var, 140).pack(side="left", padx=6)
-        self._hint(g, "Office files and images always become PDFs.").pack(side="left", padx=8)
-
-        # images -> pdf
-        g = group("img2pdf")
-        self.img_page_var = ctk.StringVar(value=self._cfg("img_page", "A4 (fit)"))
-        self.img_combine_var = ctk.BooleanVar(value=self._cfg("img_combine", True))
-        self.img_search_var = ctk.BooleanVar(value=self._cfg("img_searchable", False))
-        ctk.CTkLabel(g, text="Page size:").pack(side="left")
-        self._menu(g, ["A4 (fit)", "Original size"], self.img_page_var, 120).pack(side="left", padx=6)
-        ctk.CTkSwitch(g, text="Combine into one PDF", variable=self.img_combine_var).pack(side="left", padx=10)
-        ctk.CTkSwitch(g, text="Make searchable (OCR)", variable=self.img_search_var).pack(side="left", padx=4)
-
-        # pdf -> images
-        g = group("pdf2img")
-        self.img_fmt_var = ctk.StringVar(value=self._cfg("img_format", "PNG"))
-        self.img_dpi_var = ctk.StringVar(value=self._cfg("img_dpi", "200"))
-        ctk.CTkLabel(g, text="Format:").pack(side="left")
-        self._menu(g, ["PNG", "JPG"], self.img_fmt_var, 80).pack(side="left", padx=6)
-        ctk.CTkLabel(g, text="Resolution (DPI):").pack(side="left", padx=(12, 0))
-        self._menu(g, ["100", "150", "200", "300"], self.img_dpi_var, 80).pack(side="left", padx=6)
-        self._hint(g, "Each PDF gets its own folder of page images.").pack(side="left", padx=8)
-
-        # split
-        g = group("split")
-        self.split_mode_var = ctk.StringVar(value=self._cfg("split_mode", "Every page"))
-        ctk.CTkLabel(g, text="Split:").pack(side="left")
-        self._menu(g, ["Every page", "Every N pages", "Custom ranges"], self.split_mode_var, 140,
-                   command=lambda _v: self._update_split_hint()).pack(side="left", padx=6)
-        self.split_entry = ctk.CTkEntry(g, width=230)
-        self.split_entry.pack(side="left", padx=6)
-        self._hint(g, "Each part becomes its own PDF.").pack(side="left", padx=6)
-
-        # rotate
-        g = group("rotate")
-        self.rot_var = ctk.StringVar(value=self._cfg("rotate_angle", "90° clockwise"))
-        ctk.CTkLabel(g, text="Rotate:").pack(side="left")
-        self._menu(g, ["90° clockwise", "180°", "90° counter-clockwise"], self.rot_var, 170).pack(side="left", padx=6)
-        ctk.CTkLabel(g, text="Pages:").pack(side="left", padx=(12, 0))
-        self.rot_entry = ctk.CTkEntry(g, width=230, placeholder_text="blank = all pages, or e.g. 1-3, 7")
-        self.rot_entry.pack(side="left", padx=6)
-
-        # delete / reorder
-        g = group("pages")
-        self.pages_lbl = ctk.CTkLabel(g, text="Pages:")
-        self.pages_lbl.pack(side="left")
-        self.pages_entry = ctk.CTkEntry(g, width=300)
-        self.pages_entry.pack(side="left", padx=6)
-        self.pages_hint = self._hint(g, "")
-        self.pages_hint.pack(side="left", padx=6)
-
-        # compress
-        g = group("compress")
-        self.comp_var = ctk.StringVar(value=self._cfg("compress_level", "Balanced"))
-        ctk.CTkLabel(g, text="Level:").pack(side="left")
-        self._menu(g, ["Light (lossless)", "Balanced", "Strong"], self.comp_var, 150).pack(side="left", padx=6)
-        self._hint(g, "Balanced and Strong lower the resolution and quality of images.").pack(side="left", padx=8)
-
-        # merge
-        g = group("merge")
-        ctk.CTkLabel(g, text="Merged file name:").pack(side="left")
-        self.merge_entry = ctk.CTkEntry(g, width=200)
-        self.merge_entry.insert(0, self._cfg("merge_name", "merged"))
-        self.merge_entry.pack(side="left", padx=6)
-        self._hint(g, ".pdf  ·  files are merged in list order (select files, then ▲ ▼ to reorder)").pack(side="left", padx=6)
-
-        # unlock
-        g = group("unlock")
-        self._hint(g, "Asks for the password when a PDF needs one. It can't recover forgotten passwords.").pack(side="left")
-
-    def _build_common_row(self, opts):
-        row = ctk.CTkFrame(opts, fg_color="transparent")
-        row.grid(row=2, column=0, padx=10, pady=(2, 10), sticky="ew")
-        self.exists_var = ctk.StringVar(value=self._cfg("overwrite", "Auto-rename"))
-        self.open_var = ctk.BooleanVar(value=self._cfg("open_folder", True))
-        ctk.CTkLabel(row, text="If a file exists:").pack(side="left")
-        self._menu(row, ["Auto-rename", "Overwrite"], self.exists_var, 120).pack(side="left", padx=6)
-        ctk.CTkCheckBox(row, text="Open folder when finished", variable=self.open_var).pack(side="left", padx=20)
-
-    # ---- task switching -----------------------------------------------------------
-    def _on_task_change(self, _label=None, keep_files=False):
-        key = self._task_key()
-        ext = self._current_ext()
-        if not keep_files:
-            self.files = [f for f in self.files if f.suffix.lower() in ext]  # keep files that still fit
-            self.status.clear()
-            self.retry_files = []
-            self.retry_btn.configure(state="disabled", text="Retry failed")
-        self._refresh_list()
-
-        # OCR row
-        ocr_visible = key in OCR_TASKS
-        if ocr_visible:
-            self.ocr_row.grid()
-        else:
-            self.ocr_row.grid_remove()
-        show_mode = key in ("auto", "pdf2word", "searchable")
-        for w in (self.ocr_lbl, self.ocr_menu):
-            w.grid() if show_mode else w.grid_remove()
-        self.keep_sw.grid() if key in ("auto", "pdf2word") else self.keep_sw.grid_remove()
-        values = ["Auto", "Force OCR"] if key == "searchable" else ["Auto", "Force OCR", "Off"]
-        self.ocr_menu.configure(values=values)
-        if self.ocr_var.get() not in values:
-            self.ocr_var.set("Auto")
-
-        # task-specific group
-        group_of = {"auto": "auto", "img2pdf": "img2pdf", "pdf2img": "pdf2img", "split": "split",
-                    "rotate": "rotate", "delete": "pages", "reorder": "pages", "merge": "merge",
-                    "compress": "compress", "unlock": "unlock"}
-        name = group_of.get(key)
-        for gname, frame in self.groups.items():
-            frame.grid() if gname == name else frame.grid_remove()
-        if name:
-            self.task_holder.grid()
-        else:
-            self.task_holder.grid_remove()
-
-        if key == "delete":
-            self.pages_lbl.configure(text="Pages to delete:")
-            self.pages_entry.configure(placeholder_text="e.g. 2, 5-7, last-1, last")
-            self.pages_hint.configure(text="")
-        elif key == "reorder":
-            self.pages_lbl.configure(text="New order:")
-            self.pages_entry.configure(placeholder_text="e.g. 3, 1, 2, 5-9")
-            self.pages_hint.configure(text="Pages you don't list follow at the end. 9-5 counts down; a page listed twice is copied.")
-        self._update_split_hint()
-
-    def _update_split_hint(self):
-        mode = self.split_mode_var.get()
-        text = {"Every page": "(not needed)", "Every N pages": "N, e.g. 10",
-                "Custom ranges": "e.g. 1-3, 4-6, 7"}[mode]
-        self.split_entry.configure(placeholder_text=text, state="disabled" if mode == "Every page" else "normal")
-
-    # ---- file handling ---------------------------------------------------------------
-    def add_files(self):
-        key = self._task_key()
-        ext = self._current_ext()
-        label = TASK_BY_KEY[key][3]
-        pattern = " ".join(f"*{e}" for e in ext)
-        paths = filedialog.askopenfilenames(title="Select files", filetypes=[(label, pattern), ("All files", "*.*")])
-        self._add_paths(Path(p) for p in paths)
-
-    def add_folder(self):
-        folder = filedialog.askdirectory(title="Select a folder")
-        if folder:
-            found, errors = scan_folder(Path(folder), self._current_ext(), bool(self.recursive_var.get()))
-            if errors:
-                self.log(f"Some folders could not be read ({errors}); they were skipped.")
-            if not found:
-                self.log("No matching files in that folder.")
-            self._add_paths(found)
-
-    def _on_drop(self, event):
-        if self.busy:
-            return
-        ext = self._current_ext()
-        recursive = bool(self.recursive_var.get())
-        found, ignored, errors = [], [], 0
-        for raw in self.tk.splitlist(event.data):  # handles paths with spaces
-            p = Path(raw)
-            if p.is_dir():
-                f, e = scan_folder(p, ext, recursive)
-                found += f
-                errors += e
-            elif p.suffix.lower() in ext:
-                found.append(p)
-            else:
-                ignored.append(p.name)
-        if ignored:
-            self.log(f"Ignored (not supported for this task): {', '.join(ignored)}")
-        if errors:
-            self.log(f"Some folders could not be read ({errors}); they were skipped.")
-        self._add_paths(found)
-
-    def _add_paths(self, paths):
-        ext = self._current_ext()
-        for p in paths:
-            if p.suffix.lower() in ext and p not in self.files and not p.name.startswith("~$"):
-                self.files.append(p)
-        self._refresh_list()
-
-    def _selected_indices(self) -> list[int]:
-        return sorted(int(i) for i in self.tree.selection())
-
-    def remove_selected(self):
-        if self.busy:
-            return
-        gone = set(self._selected_indices())
-        if not gone:
-            return
-        for i in gone:
-            self.status.pop(self.files[i], None)
-        self.files = [f for i, f in enumerate(self.files) if i not in gone]
-        self._refresh_list()
-
-    def move_selected(self, delta: int):
-        """Move the selected files one step up (-1) or down (+1)."""
-        idx = self._selected_indices()
-        if self.busy or not idx:
-            return
-        if delta < 0:
-            if idx[0] == 0:
-                return
-            for i in idx:
-                self.files[i - 1], self.files[i] = self.files[i], self.files[i - 1]
-        else:
-            if idx[-1] == len(self.files) - 1:
-                return
-            for i in reversed(idx):
-                self.files[i + 1], self.files[i] = self.files[i], self.files[i + 1]
-        self._refresh_list(select=[i + delta for i in idx])
-
-    def sort_files(self):
-        if not self.busy:
-            self.files.sort(key=natural_key)
-            self._refresh_list()
-
-    def clear_files(self):
-        if self.busy:
-            return
-        self.files.clear()
-        self.status.clear()
-        self._refresh_list()
-
-    def _refresh_list(self, select=None):
-        self.tree.delete(*self.tree.get_children())
-        marks = {"ok": "✓  ", "fail": "✗  "}
-        for k, p in enumerate(self.files):
-            st = self.status.get(p, "")
-            self.tree.insert("", "end", iid=str(k), values=(f"{marks.get(st, '')}{p.name}", str(p.parent)),
-                             tags=(st,) if st else ())
-        if select:
-            keep = [str(i) for i in select if 0 <= i < len(self.files)]
-            if keep:
-                self.tree.selection_set(keep)
-                self.tree.see(keep[0])
-        if self.files:
-            self.empty_lbl.place_forget()
-        else:
-            self.empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
-        n = len(self.files)
-        self.count_label.configure(text=f"{n} file{'s' if n != 1 else ''}")
-
-    def choose_output(self):
-        folder = filedialog.askdirectory(title="Choose output folder")
-        if folder:
-            self.out_entry.delete(0, "end")
-            self.out_entry.insert(0, folder)
-
-    # ---- logging / queue --------------------------------------------------------------
-    def log(self, text: str):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", text + "\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
-
-    def save_log(self):
-        content = self.log_box.get("1.0", "end").strip()
-        if not content:
-            messagebox.showinfo("Save log", "The log is empty.")
-            return
-        path = filedialog.asksaveasfilename(
-            title="Save log", defaultextension=".txt", filetypes=[("Text file", "*.txt")],
-            initialfile=f"converter-log-{time.strftime('%Y%m%d-%H%M%S')}.txt")
-        if path:
-            try:
-                Path(path).write_text(content + "\n", encoding="utf-8")
-            except OSError as e:
-                messagebox.showerror("Save log", f"Could not save the log:\n{e}")
-
-    def _poll_queue(self):
-        try:
-            while True:
-                kind, value = self.msgs.get_nowait()
-                if kind == "log":
-                    self.log(value)
-                elif kind == "progress":
-                    self.progress.set(value)
-                elif kind == "ask_password":
-                    self._show_password_dialog(*value)
-                elif kind == "done":
-                    self._finish(value)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_queue)
-
-    def _set_languages(self, langs):
-        """Offer the installed language packs in the Language box."""
-        combos = [f"eng+{l}" for l in langs if l != "eng"] if "eng" in langs and len(langs) <= 12 else []
-        self.lang_box.configure(values=(list(langs) + combos) or ["eng"])
-
-    def _check_tesseract(self):
-        """Look for Tesseract at start-up; if it's missing, warn once per launch (unless silenced)."""
-        try:
-            ok = configure_tesseract()
-        except Exception:
-            ok = False
-        if ok:
-            langs = get_installed_languages()
-            if langs:
-                self._set_languages(langs)
-            lacking = missing_languages(self.lang_var.get())
-            if lacking:
-                self.log(f"Note: the OCR language pack(s) {', '.join(lacking)} are not installed in Tesseract. "
-                         f"Installed: {', '.join(langs)}. See {LANG_PACKS_URL}")
-            return
-        self.log("Tesseract OCR not found: OCR features are unavailable until it is installed.")
-        if self.hide_tess_warning:
-            return
-        dlg = TesseractWarning(self)
-        self.wait_window(dlg)
-        if dlg.dont_show.get():
-            self.hide_tess_warning = True
-            self._save_settings()
-        if dlg.open_download:
-            webbrowser.open(TESSERACT_DOWNLOAD_URL)
-
-    def _show_password_dialog(self, name, attempt):
-        if self.cancel_event.is_set():  # cancelled/closing: don't open a dialog nobody is waiting for
-            self.pw_reply.put(None)
-            return
-        dlg = PasswordDialog(self, name, attempt)
-        self.wait_window(dlg)
-        self.pw_reply.put(dlg.result)
-
-    def _ask_password(self, name, attempt):
-        """Called on the worker thread: asks the UI thread and waits for the answer."""
-        self.msgs.put(("ask_password", (name, attempt)))
-        while True:
-            try:
-                return self.pw_reply.get(timeout=0.2)
-            except queue.Empty:
-                if self.cancel_event.is_set():
-                    return None
-
-    # ---- settings ------------------------------------------------------------------------
-    def _collect(self) -> dict:
-        out = self.out_entry.get().strip()
-        return dict(
-            task=self._task_key(),
-            files=list(self.files),
-            out_dir=Path(out) if out else None,
-            overwrite=self.exists_var.get() == "Overwrite",
-            ocr_mode=self.ocr_var.get(),
-            lang=self.lang_var.get().strip() or "eng",
-            threads=self.threads_var.get(),
-            keep_breaks=bool(self.keep_var.get()),
-            auto_pdf=self.auto_pdf_var.get(),
-            img_page=self.img_page_var.get(),
-            img_combine=bool(self.img_combine_var.get()),
-            img_searchable=bool(self.img_search_var.get()),
-            img_format=self.img_fmt_var.get(),
-            img_dpi=self.img_dpi_var.get(),
-            split_mode=self.split_mode_var.get(),
-            split_spec=self.split_entry.get(),
-            rotate_angle=self.rot_var.get(),
-            rotate_pages=self.rot_entry.get(),
-            pages_spec=self.pages_entry.get(),
-            compress_level=self.comp_var.get(),
-            merge_name=self.merge_entry.get().strip() or "merged",
-            recursive=bool(self.recursive_var.get()),
-        )
-
-    def _save_settings(self):
-        s = self._collect()
-        keep = ("ocr_mode", "lang", "threads", "keep_breaks", "auto_pdf", "img_page", "img_combine",
-                "img_searchable", "img_format", "img_dpi", "split_mode", "rotate_angle", "compress_level",
-                "merge_name", "recursive")
-        data = {k: s[k] for k in keep}
-        data["task"] = self.task_var.get()
-        data["out_dir"] = str(s["out_dir"]) if s["out_dir"] else ""
-        data["overwrite"] = self.exists_var.get()
-        data["open_folder"] = bool(self.open_var.get())
-        data["hide_tess_warning"] = self.hide_tess_warning
-        save_settings(data)
-
-    # ---- running ---------------------------------------------------------------------------
-    def _validate(self, s: dict):
-        task = s["task"]
-        if s["out_dir"] and not s["out_dir"].is_dir():
-            return "That output folder does not exist."
-        if task == "merge" and len(s["files"]) < 2:
-            return "Add at least two PDFs to merge."
-        try:
-            if task in ("delete", "reorder"):
-                check_spec_syntax(s["pages_spec"])
-            elif task == "rotate" and s["rotate_pages"].strip():
-                check_spec_syntax(s["rotate_pages"])
-            elif task == "split":
-                if s["split_mode"] == "Every N pages":
-                    if not s["split_spec"].strip().isdigit() or int(s["split_spec"]) < 1:
-                        return "For 'Every N pages', enter a whole number such as 10."
-                elif s["split_mode"] == "Custom ranges":
-                    check_spec_syntax(s["split_spec"])
-        except ValueError as e:
-            return f"Page list problem: {e}"
-        return None
-
-    def start_conversion(self, files=None):
-        if self.busy:
-            return
-        s = self._collect()
-        if files is not None:
-            s["files"] = list(files)
-        if not s["files"]:
-            messagebox.showinfo("Nothing to do", "Add at least one file first.")
-            return
-        problem = self._validate(s)
-        if problem:
-            messagebox.showerror("Check your settings", problem)
-            return
-
-        self._save_settings()
-        self.busy = True
-        self.cancel_event.clear()
-        while True:  # forget any password answer left over from an earlier run
-            try:
-                self.pw_reply.get_nowait()
-            except queue.Empty:
-                break
-        self.status = {k: v for k, v in self.status.items() if k not in s["files"]}
-        self._refresh_list()
-        self.convert_btn.configure(state="disabled", text="Working…")
-        self.cancel_btn.configure(state="normal", text="Cancel")
-        self.retry_btn.configure(state="disabled")
-        self.progress.set(0)
-        threading.Thread(target=self._worker, args=(s,), daemon=True).start()
-
-    def _worker(self, s):
-        post = self.msgs.put
-        try:
-            summary = run_batch(s, lambda t: post(("log", t)), lambda f: post(("progress", f)),
-                                self.cancel_event, self._ask_password)
-        except Exception as e:  # something unexpected outside a single file
-            post(("log", f"✗ {e}"))
-            post(("log", traceback.format_exc(limit=2).strip()))
-            summary = dict(ok=0, failed=len(s["files"]), ok_files=[], failed_files=list(s["files"]),
-                           remaining=[], outputs=[], cancelled=False)
-        post(("log", f"\nDone. {summary['ok']} succeeded, {summary['failed']} failed"
-                     + (", cancelled." if summary["cancelled"] else ".")))
-        post(("done", summary))
-
-    def cancel_conversion(self):
-        if self.busy:
-            self.cancel_event.set()
-            self.cancel_btn.configure(state="disabled", text="Cancelling…")
-            self.log("Cancelling after the current step…")
-
-    def retry_failed(self):
-        if self.retry_files and not self.busy:
-            self.start_conversion(files=list(self.retry_files))
-
-    def _finish(self, r):
-        self.busy = False
-        self.convert_btn.configure(state="normal", text="Convert")
-        self.cancel_btn.configure(state="disabled", text="Cancel")
-        for f in r["ok_files"]:
-            self.status[f] = "ok"
-        for f in r["failed_files"]:
-            self.status[f] = "fail"
-        self._refresh_list()
-
-        self.retry_files = list(r["failed_files"]) + list(r["remaining"])
-        n = len(self.retry_files)
-        self.retry_btn.configure(state="normal" if n else "disabled",
-                                 text=f"Retry ({n})" if n else "Retry failed")
-        self._save_settings()
-
-        if self.closing:
-            self.destroy()
-            return
-        if self.open_var.get() and r["outputs"] and not r["cancelled"]:
-            first = r["outputs"][0]
-            target = self.out_entry.get().strip() or (first if first.is_dir() else first.parent)
-            open_folder(Path(target))
-
-        ok, failed = r["ok"], r["failed"]
-        if r["cancelled"]:
-            messagebox.showinfo("Cancelled", f"Stopped. {ok} finished, {failed} failed, {len(r['remaining'])} not started.")
-        elif failed:
-            messagebox.showwarning("Finished with errors", f"{ok} succeeded, {failed} failed. See the log; use Retry to try the failed ones again.")
-        else:
-            messagebox.showinfo("Finished", f"All {ok} item(s) done.")
-
-    def _on_close(self):
-        if self.busy:
-            if messagebox.askyesno("Quit", "A conversion is running. Cancel it and quit?"):
-                self.closing = True
-                self.cancel_event.set()
-                self.cancel_btn.configure(state="disabled", text="Cancelling…")
-            return
-        self._save_settings()
-        self.destroy()
-
-
-if __name__ == "__main__":
-    App().mainloop()
