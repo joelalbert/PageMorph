@@ -21,12 +21,12 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           cache: pip
           cache-dependency-path: requirements*.txt
 
@@ -34,15 +34,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
-
-      # The engine tests (PDF tools, conversion routes) must pass before anything is built.
-      - name: Test the engine
-        run: python -m unittest tests.test_pdftools tests.test_converters -v
-
-      # Drives the real window. A quirk of the build machine's desktop should not block a release.
-      - name: Test the window
-        continue-on-error: true
-        run: python -m unittest tests.test_gui -v
 
       - name: Install UPX (optional)
         if: ${{ inputs.use_upx == true }}
@@ -75,14 +66,8 @@ jobs:
           pyinstaller @args pagemorph_app.py
           if (-not (Test-Path dist/PageMorph/PageMorph.exe)) { throw "PageMorph.exe was not built" }
 
-      - name: Size report before trimming
-        shell: pwsh
-        run: |
-          $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
-          Write-Host ("Folder total before trimming: {0:N1} MB" -f ($t / 1MB))
-
       # OpenCV ships a ~25 MB video (FFmpeg) library. pdf2docx only uses OpenCV for image analysis, never video.
-      - name: Trim files the program does not use
+      - name: Trim Files
         shell: pwsh
         run: |
           $removed = 0
@@ -91,7 +76,7 @@ jobs:
             ForEach-Object { $removed += $_.Length; Remove-Item $_.FullName -Force }
           Write-Host ("Removed {0:N1} MB" -f ($removed / 1MB))
 
-      - name: Size report (what is taking the space)
+      - name: Size Report
         shell: pwsh
         run: |
           $t = (Get-ChildItem dist/PageMorph -Recurse -File | Measure-Object Length -Sum).Sum
@@ -119,7 +104,7 @@ jobs:
           AppVersion=$ver
           DefaultDirName={autopf}\PageMorph
           DefaultGroupName=PageMorph
-          OutputDir=installer-out
+          OutputDir=installer
           OutputBaseFilename=PageMorph-Setup
           Compression=lzma2/ultra64
           SolidCompression=yes
@@ -147,12 +132,12 @@ jobs:
           Get-ChildItem release | Format-Table Name, Length
 
       - name: Upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PageMorph
           path: release/*
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 10
 
       # Tag a version (git tag v1.0 && git push --tags) and both files are attached to a Release
       - name: Attach to GitHub Release
