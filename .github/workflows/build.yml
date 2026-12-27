@@ -89,7 +89,7 @@ jobs:
       - name: Portable zip
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/PageMorph -DestinationPath PageMorph-portable.zip -CompressionLevel Optimal
+          Compress-Archive -Path dist/PageMorph/* -DestinationPath PageMorph-portable.zip -CompressionLevel Optimal
           Get-Item PageMorph-portable.zip | Format-Table Name, Length
 
       # One setup exe with the strongest compression (LZMA2, solid): the smallest download.
