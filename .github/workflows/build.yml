@@ -121,13 +121,13 @@ jobs:
           Filename: "{app}\PageMorph.exe"; Description: "Start PageMorph"; Flags: nowait postinstall skipifsilent
           "@ | Set-Content -Path installer.iss -Encoding UTF8
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
-          Get-ChildItem installer-out | Format-Table Name, Length
+          Get-ChildItem installer | Format-Table Name, Length
 
       - name: Gather the downloads into one folder
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          Copy-Item installer-out/PageMorph-Setup.exe release/
+          Copy-Item installer/PageMorph-Setup.exe release/
           Copy-Item PageMorph-portable.zip release/
           Get-ChildItem release | Format-Table Name, Length
 
