@@ -9,13 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import components as C  # noqa: E402
 import converters as V  # noqa: E402
 import pdftools as P  # noqa: E402
 
 
-def new_rc(td, files=(), **kw):
-    return V.RunCtx(lambda t: None, lambda f: None, threading.Event(), Path(td) / "out", False, "eng",
-                    lambda n, a: None, [str(f) for f in files], **kw)
+def new_rc(td, files=(), logs=None, **kw):
+    return V.RunCtx(logs.append if logs is not None else (lambda t: None), lambda f: None, threading.Event(),
+                    Path(td) / "out", False, "eng", lambda n, a: None, [str(f) for f in files], **kw)
 
 
 class RouteTests(unittest.TestCase):
@@ -112,6 +113,86 @@ class ConvertTests(unittest.TestCase):
         with self.assertRaises(V.MissingComponents) as cm:
             V.convert_file(rc, src, "wav")
         self.assertEqual(cm.exception.keys, ["ffmpeg"])
+
+
+@unittest.skipUnless(C.path("ffmpeg"), "FFmpeg is not installed here")
+class VideoTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+
+        self.td = Path(tempfile.mkdtemp())
+        self.src = self.td / "clip.mp4"
+        subprocess.run([C.path("ffmpeg"), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=160x120:r=10",
+                        "-f", "lavfi", "-i", "sine=d=1", "-shortest", "-pix_fmt", "yuv420p", str(self.src)], check=True)
+        self._detect = V.detect_gpu
+        self._run = C.run
+        self.addCleanup(self._restore)
+        V._gpu_cache.clear()
+
+    def _restore(self):
+        V.detect_gpu = self._detect
+        C.run = self._run
+        V._gpu_cache.clear()
+
+    def test_same_format_gives_a_clear_error(self):
+        with self.assertRaises(RuntimeError) as cm:
+            V.convert_file(new_rc(self.td, [self.src]), self.src, "mp4")
+        self.assertIn("already in this format", str(cm.exception))
+
+    def test_cpu_conversion_by_default(self):
+        logs = []
+        rc = new_rc(self.td, [self.src], logs)                       # use_gpu is off unless asked for
+        out = V.convert_file(rc, self.src, "mkv")
+        self.assertTrue(out.exists() and out.stat().st_size > 0)
+        self.assertFalse(any("GPU" in l for l in logs))
+
+    def test_gpu_requested_but_none_present_uses_cpu_and_says_so_once(self):
+        logs = []
+        rc = new_rc(self.td, [self.src], logs, use_gpu=True)
+        V.convert_file(rc, self.src, "mkv")
+        V.convert_file(rc, self.src, "mov")
+        self.assertEqual(sum("no usable GPU encoder" in l for l in logs), 1)
+        self.assertTrue((self.td / "out" / "clip.mkv").exists() and (self.td / "out" / "clip.mov").exists())
+
+    def test_failed_gpu_encode_falls_back_to_the_cpu(self):
+        V.detect_gpu = lambda cancel=None: ("NVIDIA", "h264_nvenc")      # claim a GPU; the real encode will fail
+        logs = []
+        rc = new_rc(self.td, [self.src], logs, use_gpu=True)
+        out = V.convert_file(rc, self.src, "m4v")
+        self.assertTrue(out.exists() and out.stat().st_size > 0)
+        self.assertTrue(any("encoding on the NVIDIA GPU" in l for l in logs))
+        self.assertTrue(any("retrying on the CPU" in l for l in logs))
+
+    def test_gpu_is_not_used_for_formats_without_a_gpu_encoder(self):
+        def boom(cancel=None):
+            raise AssertionError("the GPU must not be probed for this format")
+
+        V.detect_gpu = boom
+        rc = new_rc(self.td, [self.src], use_gpu=True)
+        self.assertTrue(V.convert_file(rc, self.src, "avi").exists())    # AVI always uses the CPU
+        self.assertTrue(V.convert_file(rc, self.src, "mp3").exists())    # and so does audio
+
+    def test_gpu_arguments(self):
+        args = V.gpu_video_args("h264_nvenc", "mp4")
+        self.assertIn("h264_nvenc", args)
+        self.assertIn("+faststart", args)
+        self.assertIn("format=nv12", " ".join(args))
+        self.assertNotIn("+faststart", V.gpu_video_args("h264_qsv", "mkv"))
+        self.assertEqual(V.GPU_TARGETS, {"mp4", "m4v", "mov", "mkv", "flv"})
+
+    def test_detect_picks_the_first_encoder_that_works(self):
+        tried = []
+
+        def fake_run(cmd, cancel, timeout=3600, on_line=None, cwd=None):
+            enc = cmd[cmd.index("-c:v") + 1]
+            tried.append(enc)
+            return (0 if enc == "h264_qsv" else 1), ""
+
+        C.run = fake_run
+        self.assertEqual(V.detect_gpu(), ("Intel", "h264_qsv"))
+        self.assertEqual(tried, ["h264_nvenc", "h264_qsv"])
+        self.assertEqual(V.detect_gpu(), ("Intel", "h264_qsv"))          # remembered: no second probe
+        self.assertEqual(tried, ["h264_nvenc", "h264_qsv"])
 
 
 if __name__ == "__main__":
