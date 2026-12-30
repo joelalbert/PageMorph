@@ -100,6 +100,36 @@ class GuiTests(unittest.TestCase):
         self.app._add([self.td / "x.png"])                              # adding more files keeps a valid choice
         self.assertEqual(self.app._target(), "docx")
 
+    def _pick(self, cat, fmt):
+        self.app.cat_var.set(cat)
+        self.app._fill_formats(cat, fmt)
+
+    def test_gpu_switch_shows_only_for_video_to_an_h264_format(self):
+        self.assertFalse(self.app.gpu_row.winfo_ismapped())            # nothing selected
+        self.app._add([self.td / "clip.avi"])
+        self._pick("Video", "mp4")
+        self.app.update()
+        self.assertTrue(self.app.gpu_row.winfo_ismapped())
+        self._pick("Video", "webm")                                    # WebM has no GPU encoder here
+        self.app.update()
+        self.assertFalse(self.app.gpu_row.winfo_ismapped())
+        self._pick("Audio", "mp3")
+        self.app.update()
+        self.assertFalse(self.app.gpu_row.winfo_ismapped())
+        self.app.clear_files()
+        self.app._add([self.td / "doc.docx"])                          # not a video at all
+        self.app.update()
+        self.assertFalse(self.app.gpu_row.winfo_ismapped())
+
+    def test_gpu_setting_defaults_to_off_and_is_remembered(self):
+        self.assertFalse(self.app.gpu_var.get())
+        self.app.gpu_var.set(True)
+        self.app._save()
+        self.app.destroy()
+        self.app = A.App()
+        self.app.update()
+        self.assertTrue(self.app.gpu_var.get())
+
     def test_missing_component_is_explained_not_crashed(self):
         (self.td / "a.mp3").write_bytes(b"x")
         self.app._add([self.td / "a.mp3"])
