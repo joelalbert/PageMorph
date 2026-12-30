@@ -454,6 +454,13 @@ class App(*_BASES):
         self._menu(row, ["Auto", "1", "2", "3", "4", "6", "8"], self.threads_var, 75).pack(side="left", padx=6)
         ctk.CTkSwitch(row, text="Keep line breaks", variable=self.keep_var).pack(side="left", padx=14)
 
+        self.gpu_row = ctk.CTkFrame(f, fg_color="transparent")  # video only: see _update_gpu_row
+        self.gpu_row.grid(row=3, column=0, columnspan=4, padx=12, pady=(0, 10), sticky="w")
+        self.gpu_var = ctk.BooleanVar(value=bool(self.cfg.get("use_gpu", False)))
+        ctk.CTkSwitch(self.gpu_row, text="Use GPU when available", variable=self.gpu_var).pack(side="left")
+        self._hint(self.gpu_row, "NVIDIA, Intel or AMD · MP4, MKV, MOV, M4V, FLV · falls back to the CPU").pack(side="left", padx=12)
+        self.gpu_row.grid_remove()
+
     def _lang_box(self, parent):
         box = ctk.CTkComboBox(parent, values=["eng", "eng+hin", "eng+mal", "hin", "mal"], variable=self.lang_var, width=120)
         box.pack(side="left", padx=6)
@@ -569,6 +576,7 @@ class App(*_BASES):
         self._on_tool_change(None, initial=True)
         self._refresh_list()
         self._refresh_targets()
+        self._update_gpu_row()
 
     def _drop_unusable_files(self):
         keep = [f for f in self.files if self._accepts(f)]
@@ -763,6 +771,7 @@ class App(*_BASES):
                 text="Add files to see what they can become." if not self.files else
                 "These files have no format in common. Add one kind of file at a time (or convert them to PDF).",
                 text_color="gray50")
+            self._update_gpu_row()
             return
         available = set(self.label_key.values())
         if prev_fmt not in available:       # nothing sensible selected yet: start from the most common choice
@@ -778,6 +787,15 @@ class App(*_BASES):
         pick = next((l for l, t in items if t == prefer), items[0][0])
         self.fmt_var.set(pick)
         self._update_route()
+
+    def _update_gpu_row(self):
+        """The GPU switch only matters for video files that are being converted to an H.264 format."""
+        show = (self.mode == "Convert" and self._target() in V.GPU_TARGETS
+                and any(f in V.VIDEO for f in self._formats()))
+        if show:
+            self.gpu_row.grid()
+        else:
+            self.gpu_row.grid_remove()
 
     def _on_category(self, cat):
         self._fill_formats(cat)
@@ -809,6 +827,7 @@ class App(*_BASES):
         if missing:
             text += "\nNeeds: " + ", ".join(C.COMPONENTS[k].title for k in sorted(missing)) + "  (click Components… to get it)"
         self.route_lbl.configure(text=text, text_color=("#b42318", "#f97066") if missing else "gray50")
+        self._update_gpu_row()
 
     # ---- components
     def open_components(self):
@@ -896,7 +915,7 @@ class App(*_BASES):
             recursive=bool(self.recursive_var.get()), merge_name=self.merge_entry.get().strip() or "merged",
             split_mode=self.split_mode_var.get(), rotate_angle=self.rot_var.get(), compress_level=self.comp_var.get(),
             img_page=self.img_page_var.get(), img_combine=bool(self.img_combine_var.get()),
-            img_searchable=bool(self.img_search_var.get())))
+            img_searchable=bool(self.img_search_var.get()), use_gpu=bool(self.gpu_var.get())))
 
     def _tools_settings(self, files) -> dict:
         out = self.out_entry.get().strip()
@@ -990,7 +1009,8 @@ class App(*_BASES):
         if job[0] == "convert":
             opts = dict(out_dir=out or None, overwrite=self.exists_var.get() == "Overwrite",
                         lang=self.lang_var.get().strip() or "eng", ocr_mode=self.ocr_var.get(),
-                        keep_breaks=bool(self.keep_var.get()), threads=self.threads_var.get())
+                        keep_breaks=bool(self.keep_var.get()), threads=self.threads_var.get(),
+                        use_gpu=bool(self.gpu_var.get()))
             threading.Thread(target=self._worker_convert, args=(job[1], job[2], opts), daemon=True).start()
         else:
             threading.Thread(target=self._worker_tools, args=(job[1],), daemon=True).start()
@@ -999,7 +1019,8 @@ class App(*_BASES):
         post = self.msgs.put
         rc = V.RunCtx(lambda t: post(("log", t)), lambda f: post(("progress", f)), self.cancel_event,
                       opts["out_dir"], opts["overwrite"], opts["lang"], self._ask_password, files,
-                      ocr_mode=opts["ocr_mode"], keep_breaks=opts["keep_breaks"], threads=opts["threads"])
+                      ocr_mode=opts["ocr_mode"], keep_breaks=opts["keep_breaks"], threads=opts["threads"],
+                      use_gpu=opts["use_gpu"])
         rc.f_total = len(files)
         ok, failed, outs, missing, cancelled = [], [], [], set(), False
         try:
