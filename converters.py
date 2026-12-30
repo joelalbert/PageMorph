@@ -100,11 +100,12 @@ class RunCtx:
     """Settings and helpers shared by every converter during one batch."""
 
     def __init__(self, log, progress, cancel: threading.Event, out_dir, overwrite, lang, ask_password, files,
-                 ocr_mode="Auto", keep_breaks=False, threads="Auto"):
+                 ocr_mode="Auto", keep_breaks=False, threads="Auto", use_gpu=False):
         self.log, self._progress, self.cancel = log, progress, cancel
         self.out_dir = Path(out_dir) if out_dir else None
         self.overwrite, self.lang, self.ask_password = overwrite, lang or "eng", ask_password
         self.ocr_mode, self.keep_breaks, self.threads = ocr_mode, keep_breaks, threads
+        self.use_gpu, self._gpu_noted = use_gpu, False
         self.inputs = {str(Path(f).resolve()).lower() for f in files}
         self.claimed: set[str] = set()
         self.f_idx, self.f_total, self.span = 0, 1, (0.0, 1.0)
@@ -494,6 +495,47 @@ def _duration(rc, src):
         return None
 
 
+# --- GPU video encoding (optional: "Use GPU when available") -------------------------------------------
+GPU_TARGETS = {"mp4", "m4v", "mov", "mkv", "flv"}          # the H.264 targets; WebM, AVI and WMV stay on the CPU
+_GPU_ENCODERS = [("NVIDIA", "h264_nvenc"), ("Intel", "h264_qsv"), ("AMD", "h264_amf")]
+_GPU_VIDEO = {
+    "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+    "h264_qsv": ["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "23"],
+    "h264_amf": ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"],
+}
+_gpu_cache: dict = {}
+
+
+def detect_gpu(cancel: threading.Event | None = None):
+    """
+    The first hardware H.264 encoder that really works on this PC, as (vendor, encoder), or None.
+    Listing an encoder in FFmpeg proves nothing (a build lists all of them), so a tiny test clip is encoded.
+    The answer is remembered for the rest of the session.
+    """
+    ff = C.path("ffmpeg")
+    if not ff:
+        return None
+    if ff not in _gpu_cache:
+        found = None
+        for vendor, enc in _GPU_ENCODERS:
+            try:
+                code, _ = C.run([ff, "-hide_banner", "-nostdin", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.2:r=10",
+                                 "-c:v", enc, "-f", "null", "-"], cancel or threading.Event(), 30)
+            except RuntimeError:
+                code = 1
+            if code == 0:
+                found = (vendor, enc)
+                break
+        _gpu_cache[ff] = found
+    return _gpu_cache[ff]
+
+
+def gpu_video_args(encoder: str, to: str) -> list[str]:
+    """Video and audio settings for a hardware H.264 encode (same quality target as the CPU settings)."""
+    return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12", *_GPU_VIDEO[encoder],
+            "-c:a", "aac", "-b:a", "192k", *(["-movflags", "+faststart"] if to in ("mp4", "m4v") else [])]
+
+
 def _ffmpeg(to, kind):
     maps = {"video": ["-map", "0:v:0", "-map", "0:a:0?"], "audio": ["-vn", "-map", "0:a:0"],
             "gif": ["-map", "0:v:0", "-an"]}[kind]
@@ -509,8 +551,26 @@ def _ffmpeg(to, kind):
                 except ValueError:
                     pass
 
-        rc.run([C.path("ffmpeg"), "-y", "-hide_banner", "-nostdin", "-i", str(src), *maps, *codec,
-                "-progress", "pipe:1", "-nostats", str(dst)], timeout=6 * 3600, on_line=on_line)
+        def encode(settings, before=()):
+            rc.run([C.path("ffmpeg"), "-y", "-hide_banner", "-nostdin", *before, "-i", str(src), *maps, *settings,
+                    "-progress", "pipe:1", "-nostats", str(dst)], timeout=6 * 3600, on_line=on_line)
+
+        gpu = None
+        if rc.use_gpu and kind == "video" and to in GPU_TARGETS:
+            gpu = detect_gpu(rc.cancel)
+            if gpu is None and not rc._gpu_noted:
+                rc._gpu_noted = True
+                rc.log("  no usable GPU encoder found; using the CPU")
+        if gpu:
+            rc.log(f"  encoding on the {gpu[0]} GPU ({gpu[1]})")
+            try:
+                encode(gpu_video_args(gpu[1], to), ["-hwaccel", "auto"])
+                return
+            except RuntimeError as e:      # (a cancel is not a RuntimeError, so it still stops everything)
+                reason = str(e).strip().splitlines()[-1][:140] if str(e).strip() else "unknown error"
+                rc.log(f"  the GPU encode failed ({reason}); retrying on the CPU")
+                Path(dst).unlink(missing_ok=True)
+        encode(codec)
     return fn
 
 
@@ -689,6 +749,8 @@ def convert_file(rc: RunCtx, src: Path, target: str) -> Path:
         if miss:
             raise MissingComponents(miss)
         raise RuntimeError(f"no way to convert {sfmt} to {target}")
+    if not path:
+        raise RuntimeError(f"already in this format ({target})")
     last = path[-1]
     out = rc.claim(src, target, last.folder_suffix)
     rc.out_path = out
